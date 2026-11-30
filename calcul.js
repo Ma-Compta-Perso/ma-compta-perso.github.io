@@ -11,7 +11,11 @@
    ===================================================================== */
 
 // N° du FORMAT des données (≠ version de l'appli). +1 à chaque changement de format, avec une migration testée.
-export const SCHEMA = 1;
+export const SCHEMA = 2; // v1.04 — format 2 : le duo (auteur des comptes et opérations, catégories par défaut « jamais modifiées »)
+// v1.04 — La date de modification d'une catégorie par défaut que personne n'a touchée : « jamais ».
+// Pourquoi : à la fusion d'un duo, la version la plus récente gagne ; une catégorie créée à l'installation d'un 2e appareil
+// (donc plus récente) écraserait sinon une catégorie renommée sur le 1er.
+export const DATE_DEFAUT = "2000-01-01T00:00:00.000Z";
 // Signature d'un fichier de sauvegarde de cette appli (vérifiée à la restauration).
 export const FORMAT_SAUVEGARDE = "ma-compta";
 // Catégorie « système » des virements entre mes comptes (jamais proposée dans la grille).
@@ -113,8 +117,8 @@ export function categoriesParDefaut(maintenant) {
     hors_budget,
     description,
     systeme: id === ID_CAT_VIREMENT,
-    cree_le: maintenant,
-    modifie_le: maintenant,
+    cree_le: DATE_DEFAUT, // v1.04 — la même sur tous les appareils : deux installations ont des catégories par défaut IDENTIQUES
+    modifie_le: DATE_DEFAUT, // v1.04 — « jamais modifiée » : la moindre modification faite sur un appareil l'emportera dans un duo
     supprime: false,
   }));
 }
@@ -598,8 +602,25 @@ export function nomFichier(genre, aujourdhui, extension) {
 }
 
 // Migrations du FORMAT : MIGRATIONS[n] transforme une sauvegarde du format n en format n+1.
-// Format 1 = le premier : aucune migration pour l'instant.
-export const MIGRATIONS = Object.freeze({});
+// Format 1 = le premier (v1.00 → v1.03). v1.04 — format 2 : le duo.
+export const MIGRATIONS = Object.freeze({ 1: migrer1vers2 }); // v1.04
+
+// v1.04 — Les champs qui disent ce qu'EST une catégorie (pas quand ni par qui elle a été écrite).
+const CHAMPS_CATEGORIE = ["nom", "icone", "sens", "parent", "ordre", "archive", "hors_budget", "description", "systeme", "supprime"];
+
+/** v1.04 — Une catégorie par défaut telle que l'appli l'a créée, que personne n'a modifiée depuis. */
+function categorieIntacte(c, defaut) {
+  return Boolean(defaut) && CHAMPS_CATEGORIE.every((k) => c[k] === defaut[k]);
+}
+
+/** v1.04 — Format 1 → 2. Seul changement : une catégorie par défaut jamais modifiée prend les dates « jamais » (DATE_DEFAUT),
+ *  comme celles des nouvelles installations. Tout le reste est gardé tel quel. L'auteur d'un objet (cree_par, modifie_par)
+ *  est facultatif : les comptes et opérations d'avant la v1.04 n'en ont pas, l'appli fait sans. */
+function migrer1vers2(s) {
+  const defauts = new Map(categoriesParDefaut(DATE_DEFAUT).map((c) => [c.id, c]));
+  const categories = (s.categories || []).map((c) => (categorieIntacte(c, defauts.get(c.id)) ? { ...c, cree_le: DATE_DEFAUT, modifie_le: DATE_DEFAUT } : c));
+  return { ...s, schema: 2, categories };
+}
 
 /** Amène une sauvegarde au format `cible`, étape par étape. Ne modifie jamais l'objet reçu. */
 export function migrer(sauvegarde, migrations = MIGRATIONS, cible = SCHEMA) {
@@ -639,6 +660,15 @@ export function verifierSauvegarde(obj) {
   } catch (e) {
     return { ok: false, erreur: "Impossible de convertir cette ancienne sauvegarde : " + e.message };
   }
+  const v = verifierTables(s); // v1.04 — les mêmes vérifications servent aux fichiers de duo
+  if (!v.ok) return v; // v1.04
+  s.reglages = normaliserReglages(s.reglages);
+  return { ok: true, sauvegarde: s, avertissements: v.avertissements }; // v1.04
+}
+
+/** v1.04 — Vérifie (et complète) les tables d'une sauvegarde ou d'un fichier de duo, déjà au format actuel.
+ *  → { ok: true, avertissements } ou { ok: false, erreur }. Sorti de verifierSauvegarde, sans rien y changer. */
+function verifierTables(s) {
   for (const t of TABLES) {
     if (s[t] === undefined) s[t] = [];
     if (!Array.isArray(s[t])) return { ok: false, erreur: `Sauvegarde abîmée : « ${t} » n'est pas une liste.` };
@@ -679,8 +709,7 @@ export function verifierSauvegarde(obj) {
   if (orphelines) avertissements.push(`${orphelines} opération(s) pointent vers un compte ou une catégorie inconnus.`);
   const incomplets = virementsIncomplets(s.operations).length;
   if (incomplets) avertissements.push(`${incomplets} virement(s) incomplet(s) : une seule des deux opérations existe. Touchez-les dans la liste pour les supprimer.`);
-  s.reglages = normaliserReglages(s.reglages);
-  return { ok: true, sauvegarde: s, avertissements };
+  return { ok: true, avertissements }; // v1.04 — les réglages sont vus par verifierSauvegarde (un fichier de duo n'en a pas)
 }
 
 /** Les virements entre mes comptes qui ne sont PAS faits de 2 opérations actives de montants opposés.
@@ -724,20 +753,240 @@ export function anonymiser(sauvegarde) {
   return s;
 }
 
-/** Fusion de deux sauvegardes (prête pour la future synchro téléphone ↔ PC, pas encore branchée dans l'interface).
- *  Pour chaque objet (même id) : on garde la version modifiée le plus récemment (égalité → celle de `a`).
- *  Une suppression est une modification comme une autre : elle suit dans la fusion. Les réglages de `a` sont gardés. */
-export function fusionner(a, b) {
-  const r = cloner(a);
+/* =====================================================================
+   v1.04 — 👥 DUO : deux personnes (ou plusieurs appareils) qui tiennent les MÊMES comptes.
+   Pas de serveur : chacun envoie un « fichier de duo » à l'autre (WhatsApp, mail…), qui le FUSIONNE dans ses données.
+   Remplace la fonction de fusion préparée en v1.00 (jamais branchée), avec une règle qui donne le même résultat partout.
+   ===================================================================== */
+
+export const FORMAT_DUO = "ma-compta-duo"; // v1.04 — signature d'un fichier de duo (≠ une sauvegarde)
+const TABLES_SIGNEES = ["comptes", "operations"]; // v1.04 — celles dont l'appli montre l'auteur
+const CHAMPS_ECRITURE = new Set(["cree_par", "cree_le", "modifie_par", "modifie_le"]); // v1.04 — qui / quand, pas ce que l'objet dit
+
+/** v1.04 — Le JSON d'un objet, clés triées (et champs « undefined » ignorés) : deux objets identiques donnent toujours
+ *  le même texte, quel que soit l'ordre de leurs champs. Sert d'arbitre fixe en cas d'égalité parfaite. */
+function jsonCanonique(x, sauf = null) {
+  if (Array.isArray(x)) return `[${x.map((v) => jsonCanonique(v)).join(",")}]`;
+  if (x && typeof x === "object") {
+    const cles = Object.keys(x)
+      .filter((k) => x[k] !== undefined && !(sauf && sauf.has(k)))
+      .sort();
+    return `{${cles.map((k) => `${JSON.stringify(k)}:${jsonCanonique(x[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(x) ?? "null";
+}
+
+/** v1.04 — Même contenu (en laissant de côté qui l'a écrit et quand) : une telle différence ne se montre pas. */
+function memeContenu(a, b) {
+  return jsonCanonique(a, CHAMPS_ECRITURE) === jsonCanonique(b, CHAMPS_ECRITURE);
+}
+
+/** v1.04 — Des deux versions d'un même objet, celle qui reste. La MÊME règle sur chaque appareil et dans les deux sens :
+ *  tout le monde finit avec les mêmes données, même si les fichiers arrivent dans le désordre ou deux fois.
+ *  1. la plus récemment modifiée ; 2. à égalité, celle qui connaît son auteur ; 3. sinon, un ordre fixe (le texte du JSON). */
+export function versionGagnante(a, b) {
+  const ta = Date.parse(a.modifie_le);
+  const tb = Date.parse(b.modifie_le);
+  if (ta !== tb) return tb > ta ? b : a;
+  if (Boolean(a.cree_par) !== Boolean(b.cree_par)) return b.cree_par ? b : a;
+  return jsonCanonique(b) > jsonCanonique(a) ? b : a;
+}
+
+/** v1.04 — Un virement = 2 opérations : pour les compter comme UNE ligne (celle qu'on voit), on ne compte que le départ. */
+const compteDansLeBilan = (o) => !o.lien_virement || o.montant < 0;
+
+/** v1.04 — Fusion d'un fichier de duo reçu (`recu`) dans les données de l'appareil (`local`).
+ *  → { donnees, ecrire, bilan } — `ecrire` : seulement les objets à (ré)écrire dans la base ; `bilan` : ce qui change, à montrer.
+ *  Pour chaque objet (même id) : versionGagnante. Une suppression est une modification comme une autre : elle suit.
+ *  options.signerAnciens (id d'appareil) : 1er échange. Mes comptes et opérations sans auteur (notés avant la v1.04)
+ *    deviennent les miens, SANS changer leur date de modification (ce n'est pas une modification).
+ *  options.maintenant (+ appareilId) : un compte ou une catégorie supprimés d'un côté mais encore utilisés par une opération
+ *    sont rétablis (une opération ne doit jamais compter sur un compte disparu). */
+export function fusionnerDuo(local, recu, { signerAnciens = null, maintenant = null, appareilId = null } = {}) {
+  const bilan = { operations: { nouvelles: 0, modifiees: 0, supprimees: 0 }, comptes: { nouveaux: 0, modifies: 0 }, autres: 0, retablis: 0, chezLuiManquants: 0 };
+  const donnees = {};
+  const aEcrire = {};
+  const recus = {};
   for (const t of TABLES) {
-    const parId = new Map((a[t] || []).map((x) => [x.id, x]));
-    for (const x of b[t] || []) {
-      const y = parId.get(x.id);
-      if (!y || x.modifie_le > y.modifie_le) parId.set(x.id, x);
+    const parId = new Map();
+    aEcrire[t] = new Map();
+    for (const x of local[t] || []) {
+      let y = x;
+      if (signerAnciens && TABLES_SIGNEES.includes(t) && !x.cree_par) {
+        y = { ...x, cree_par: signerAnciens };
+        aEcrire[t].set(y.id, y);
+      }
+      parId.set(y.id, y);
     }
-    r[t] = cloner([...parId.values()]);
+    recus[t] = new Map((recu[t] || []).map((x) => [x.id, x]));
+    for (const x of recus[t].values()) {
+      const y = parId.get(x.id);
+      if (!y) {
+        parId.set(x.id, x);
+        aEcrire[t].set(x.id, x);
+        if (!x.supprime) compterNouveau(bilan, t, x);
+      } else if (versionGagnante(y, x) === x && jsonCanonique(x) !== jsonCanonique(y)) {
+        parId.set(x.id, x);
+        aEcrire[t].set(x.id, x);
+        if (!memeContenu(x, y)) compterChangement(bilan, t, y, x);
+      }
+    }
+    donnees[t] = [...parId.values()];
+  }
+  if (maintenant) {
+    const actives = donnees.operations.filter((o) => !o.supprime);
+    for (const [t, champ] of [
+      ["comptes", "compte"],
+      ["categories", "categorie"],
+    ]) {
+      const utilises = new Set(actives.map((o) => o[champ]));
+      donnees[t] = donnees[t].map((x) => {
+        if (!x.supprime || !utilises.has(x.id)) return x;
+        const y = { ...x, supprime: false, modifie_le: maintenant, ...(appareilId ? { modifie_par: appareilId } : {}) };
+        aEcrire[t].set(y.id, y);
+        bilan.retablis += 1;
+        return y;
+      });
+    }
+  }
+  // Ce que l'autre n'a pas encore (ou a dans une version plus ancienne) : il faudra le lui envoyer.
+  for (const t of TABLES) {
+    for (const y of donnees[t]) {
+      const x = recus[t].get(y.id);
+      const manque = x ? versionGagnante(x, y) === y && jsonCanonique(x) !== jsonCanonique(y) : !y.supprime;
+      if (manque) bilan.chezLuiManquants += 1;
+    }
+  }
+  const ecrire = {};
+  for (const t of TABLES) if (aEcrire[t].size) ecrire[t] = [...aEcrire[t].values()];
+  return { donnees, ecrire, bilan };
+}
+
+function compterNouveau(bilan, t, x) {
+  if (x.modifie_le === DATE_DEFAUT) return; // une catégorie par défaut jamais touchée : rien de neuf à montrer (un appareil neuf la reçoit sans bruit)
+  if (t === "operations") {
+    if (compteDansLeBilan(x)) bilan.operations.nouvelles += 1;
+  } else if (t === "comptes") bilan.comptes.nouveaux += 1;
+  else bilan.autres += 1;
+}
+
+function compterChangement(bilan, t, avant, apres) {
+  if (t === "operations") {
+    if (!compteDansLeBilan(apres)) return;
+    if (apres.supprime && !avant.supprime) bilan.operations.supprimees += 1;
+    else if (!apres.supprime && avant.supprime) bilan.operations.nouvelles += 1; // elle réapparaît
+    else if (!apres.supprime) bilan.operations.modifiees += 1;
+  } else if (t === "comptes") {
+    if (!apres.supprime && avant.supprime) bilan.comptes.nouveaux += 1;
+    else bilan.comptes.modifies += 1;
+  } else bilan.autres += 1;
+}
+
+/** v1.04 — Le bilan d'une fusion, en mots : ["3 nouvelles opérations", "1 opération modifiée"…] ; [] s'il n'y a rien de nouveau. */
+export function resumeBilan(b) {
+  const r = [];
+  const ajouter = (n, un, plusieurs) => {
+    if (n) r.push(`${n} ${n > 1 ? plusieurs : un}`);
+  };
+  ajouter(b.operations.nouvelles, "nouvelle opération", "nouvelles opérations");
+  ajouter(b.operations.modifiees, "opération modifiée", "opérations modifiées");
+  ajouter(b.operations.supprimees, "opération supprimée", "opérations supprimées");
+  ajouter(b.comptes.nouveaux, "nouveau compte", "nouveaux comptes");
+  ajouter(b.comptes.modifies, "compte modifié", "comptes modifiés");
+  ajouter(b.autres, "autre changement (catégories…)", "autres changements (catégories…)");
+  ajouter(b.retablis, "compte ou catégorie rétabli (encore utilisé)", "comptes ou catégories rétablis (encore utilisés)");
+  return r;
+}
+
+/** v1.04 — Une écriture faite sur CET appareil : on note qui l'a faite, et qui a créé l'objet s'il est nouveau. */
+export function signer(objet, appareilId, nouveau) {
+  if (!appareilId) return objet;
+  return { ...objet, modifie_par: appareilId, ...(nouveau && !objet.cree_par ? { cree_par: appareilId } : {}) };
+}
+
+/** v1.04 — Les appareils d'un duo, nettoyés : { [appareil_id]: { prenom, appareil, vu_le } }. Une entrée abîmée est ignorée. */
+function membresValides(m) {
+  const r = {};
+  if (!m || typeof m !== "object" || Array.isArray(m)) return r;
+  for (const [id, x] of Object.entries(m)) {
+    if (!id || !x || typeof x !== "object") continue;
+    r[id] = { prenom: normaliserPrenom(x.prenom), appareil: estTexte(x.appareil) ? x.appareil.slice(0, 40) : "", vu_le: estHorodatage(x.vu_le) ? x.vu_le : null };
   }
   return r;
+}
+
+/** v1.04 — Réunit des listes de membres : pour chaque appareil, l'information la plus récente (vu_le). */
+export function fusionnerMembres(...listes) {
+  const r = {};
+  for (const liste of listes) {
+    for (const [id, m] of Object.entries(membresValides(liste))) {
+      const a = r[id];
+      if (!a || (m.vu_le && (!a.vu_le || Date.parse(m.vu_le) > Date.parse(a.vu_le)))) r[id] = m;
+    }
+  }
+  return r;
+}
+
+/** v1.04 — Le prénom à montrer à côté d'une opération (ou d'un compte) notée par QUELQU'UN D'AUTRE du duo.
+ *  "" si c'est moi (cet appareil, ou un autre de mes appareils : même prénom), ou si l'auteur est inconnu. */
+export function auteurAffiche(objet, { membres = {}, moi = null, monPrenom = "" } = {}) {
+  const id = objet?.cree_par;
+  if (!id || id === moi) return "";
+  const prenom = normaliserPrenom(membres?.[id]?.prenom);
+  if (!prenom) return "";
+  return normaliser(prenom) === normaliser(monPrenom) ? "" : prenom;
+}
+
+/** v1.04 — Le fichier de duo : TOUTES les données partagées (suppressions comprises, pour qu'elles suivent),
+ *  sans les réglages (propres à chaque appareil), avec le duo, l'appareil qui l'envoie et les membres connus. */
+export function construireFichierDuo(donnees, { duo, de, versionAppli, maintenant }) {
+  const expediteur = { appareil_id: de.appareil_id, prenom: normaliserPrenom(de.prenom), appareil: estTexte(de.appareil) ? de.appareil.slice(0, 40) : "" };
+  const f = {
+    format: FORMAT_DUO,
+    schema: SCHEMA,
+    version_appli: versionAppli,
+    cree_le: maintenant,
+    duo: { id: duo.id, cree_le: duo.cree_le ?? null },
+    de: expediteur,
+    membres: fusionnerMembres(duo.membres, { [expediteur.appareil_id]: { prenom: expediteur.prenom, appareil: expediteur.appareil, vu_le: maintenant } }),
+  };
+  for (const t of TABLES) f[t] = cloner(donnees[t] || []);
+  return f;
+}
+
+/** v1.04 — Nom du fichier de duo : ma-compta_duo-rocco_2026-11-30.json (le prénom aide celui qui le reçoit). */
+export function nomFichierDuo(prenom, aujourdhui) {
+  const p = normaliser(prenom).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return nomFichier(p ? `duo-${p}` : "duo", aujourdhui, "json");
+}
+
+/** v1.04 — Vérifie un fichier de duo reçu (et le convertit s'il vient d'un format plus ancien).
+ *  → { ok: true, fichier, avertissements } ou { ok: false, erreur } (message clair, en français). */
+export function verifierFichierDuo(obj) {
+  const etranger = { ok: false, erreur: "Ce fichier n'est pas un fichier de duo de Ma Compta Perso (ou il est abîmé)." };
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return etranger;
+  if (obj.format === FORMAT_SAUVEGARDE) {
+    return { ok: false, erreur: "C'est une sauvegarde, pas un fichier de duo. Pour la remettre sur cet appareil, passez par ⚙️ Réglages → « Restaurer une sauvegarde »." };
+  }
+  if (obj.format !== FORMAT_DUO) return etranger;
+  if (!Number.isInteger(obj.schema) || obj.schema < 2) return { ok: false, erreur: "Fichier de duo abîmé : n° de format absent." };
+  if (obj.schema > SCHEMA) {
+    return { ok: false, erreur: `Ce fichier vient d'une version plus récente de l'appli (format n°${obj.schema}). Mettez d'abord l'appli à jour, puis recommencez.` };
+  }
+  if (!obj.duo || !estTexte(obj.duo.id) || !obj.duo.id) return { ok: false, erreur: "Fichier de duo abîmé : identifiant du duo absent." };
+  if (!obj.de || !estTexte(obj.de.appareil_id) || !obj.de.appareil_id) return { ok: false, erreur: "Fichier de duo abîmé : appareil d'origine absent." };
+  if (!estHorodatage(obj.cree_le)) return { ok: false, erreur: "Fichier de duo abîmé : date du fichier absente." };
+  let s;
+  try {
+    s = migrer(obj);
+  } catch (e) {
+    return { ok: false, erreur: "Impossible de lire ce fichier de duo : " + e.message };
+  }
+  const v = verifierTables(s);
+  if (!v.ok) return v;
+  s.de = { appareil_id: s.de.appareil_id, prenom: normaliserPrenom(s.de.prenom), appareil: estTexte(s.de.appareil) ? s.de.appareil.slice(0, 40) : "" };
+  s.membres = membresValides(s.membres);
+  return { ok: true, fichier: s, avertissements: v.avertissements };
 }
 
 /* =====================================================================
@@ -767,10 +1016,11 @@ export function messagePartage(prenom, adresse) {
     "Pour l'installer :",
     "• Android : ouvre le lien dans Chrome, menu ⋮ → « Installer l'application ».",
     "• iPhone : ouvre le lien dans Safari, bouton Partager → « Sur l'écran d'accueil ».",
+    "• Ordinateur : ouvre le lien dans Chrome ou Edge, puis clique sur l'icône d'installation dans la barre d'adresse.", // v1.04 — aussi pour un PC (rien d'autre à installer)
     "",
     "Ensuite, ouvre-la depuis son icône et laisse-toi guider. Tu peux d'abord l'essayer avec des exemples.",
     "",
-    "Important : tes chiffres restent uniquement sur ton téléphone, personne d'autre ne les voit, même pas moi. Du coup, fais une sauvegarde de temps en temps (Réglages → Partager la sauvegarde, vers ton Drive ou ton mail) : si tu perds ton téléphone, c'est elle qui garde tes comptes.",
+    "Important : tes chiffres restent uniquement sur ton appareil, personne d'autre ne les voit, même pas moi. Du coup, fais une sauvegarde de temps en temps (Réglages → Sauvegarde, vers ton Drive, ton mail ou une clé USB) : si ton appareil est perdu ou tombe en panne, c'est elle qui garde tes comptes.", // v1.04 — « appareil » : téléphone ou PC
   ].join("\n");
 }
 

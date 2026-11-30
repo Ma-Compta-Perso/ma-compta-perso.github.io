@@ -5,7 +5,7 @@
 import * as C from "./calcul.js";
 import * as S from "./stockage.js";
 
-const VERSION = "1.03"; // v1.03 — ⚠️ le même n° est dans sw.js (CACHE) et dans le nom du zip : un test le vérifie.
+const VERSION = "1.04"; // v1.04 — ⚠️ le même n° est dans sw.js (CACHE) et dans le nom du zip : un test le vérifie.
 const ADRESSE_APPLI = "https://ma-compta-perso.github.io/"; // v1.01 — l'adresse publique, la même que dans le QR code icones/qr-ma-compta.svg
 // v1.02 — L'éditeur (Rocco) : où arrivent les avis, et son compte PayPal pour les dons. Choix du 11/11/2026 : son
 // adresse perso « pour l'instant ». Pour la changer (adresse dédiée, page Tipeee…) : ici, et nulle part ailleurs.
@@ -53,6 +53,7 @@ const etat = {
   majReportee: false, // v1.01 — « Plus tard » : le bandeau se cache jusqu'à la prochaine ouverture de l'appli
   copieRestauration: false, // une copie de sécurité d'avant restauration existe
   copieMiseAJour: null, // v1.02 — { cree_le, vers } : la copie faite au 1er lancement d'une nouvelle version (🛟)
+  copieFusion: null, // v1.04 — { cree_le } : la copie faite juste avant d'ajouter le dernier fichier reçu du duo (🛟)
   persistant: null,
   erreurs: [],
   ignorerClicsJusqua: 0, // juste après un enregistrement, un 2e toucher trop rapide est ignoré
@@ -85,7 +86,44 @@ function indexer() {
 }
 
 function nomCompte(id) {
-  return cptParId.get(id)?.nom ?? "Compte inconnu";
+  const c = cptParId.get(id); // v1.04
+  return c ? nomCompteComplet(c) : "Compte inconnu"; // v1.04 — avec le prénom de l'autre, si c'est son compte
+}
+
+/* ---------- v1.04 — 👥 Duo : qui suis-je, qui a noté quoi ---------- */
+
+const moi = () => etat.meta?.appareil_id ?? null; // v1.04 — l'identifiant de CET appareil (jamais dans les sauvegardes)
+const monDuo = () => etat.meta?.duo ?? null; // v1.04
+
+/** v1.04 — Le prénom de l'autre personne du duo qui a noté cet objet ; "" si c'est moi, ou hors duo. */
+function auteurDe(objet) {
+  const duo = monDuo();
+  if (!duo) return "";
+  return C.auteurAffiche(objet, { membres: duo.membres, moi: moi(), monPrenom: etat.meta?.prenom ?? "" });
+}
+
+/** v1.04 — Le nom d'un compte, suivi du prénom de l'autre si c'est le sien : « Compte courant (Sandra) ».
+ *  Pourquoi : à deux, chacun a souvent un « Compte courant » ; sans le prénom, on ne saurait pas lequel est lequel. */
+function nomCompteComplet(c) {
+  const qui = auteurDe(c);
+  return qui ? `${c.nom} (${qui})` : c.nom;
+}
+
+/** v1.04 — « aujourd'hui », « hier », « il y a 3 jours » (dates des échanges du duo). */
+function ilYa(iso) {
+  if (!iso) return "";
+  const j = C.ecartJours(C.dateDuJour(new Date(iso)), etat.aujourdhui);
+  return j <= 0 ? "aujourd'hui" : j === 1 ? "hier" : `il y a ${j} jours`;
+}
+
+/** v1.04 — Les prénoms des AUTRES personnes du duo (sans mes propres appareils), sans doublon. */
+function autresPrenoms(duo) {
+  const vus = new Map();
+  for (const id of Object.keys(duo?.membres ?? {})) {
+    const qui = C.auteurAffiche({ cree_par: id }, { membres: duo.membres, moi: moi(), monPrenom: etat.meta?.prenom ?? "" });
+    if (qui && !vus.has(C.normaliser(qui))) vus.set(C.normaliser(qui), qui);
+  }
+  return [...vus.values()];
 }
 
 function periodeCourante() {
@@ -124,7 +162,7 @@ function nomAppareilParDefaut() {
 }
 
 function nouvelleMeta(exemple = false) {
-  return { schema: C.SCHEMA, version_appli: VERSION, derniere_sauvegarde: null, appareil: nomAppareilParDefaut(), exemple, cree_le: maintenant() };
+  return { schema: C.SCHEMA, version_appli: VERSION, derniere_sauvegarde: null, appareil: nomAppareilParDefaut(), exemple, cree_le: maintenant(), appareil_id: nouvelId() }; // v1.04 — + l'identifiant de l'appareil (duo)
 }
 
 function dateHeure(iso) {
@@ -152,6 +190,8 @@ async function chargerDonnees() {
   etat.copieRestauration = Boolean(await S.lireCopieSecurite("avant-restauration"));
   const copieMaj = await S.lireCopieSecurite("avant-mise-a-jour"); // v1.02 — pour proposer « 🛟 Revenir à l'état d'avant la mise à jour »
   etat.copieMiseAJour = copieMaj ? { cree_le: copieMaj.cree_le, vers: copieMaj.contenu?.vers ?? "" } : null; // v1.02
+  const copieFusion = await S.lireCopieSecurite("avant-fusion"); // v1.04 — pour proposer « 🛟 Revenir à l'état d'avant la dernière réception »
+  etat.copieFusion = copieFusion ? { cree_le: copieFusion.cree_le } : null; // v1.04
 }
 
 /** v1.02 — 🛟 Au 1er lancement d'une nouvelle version, AVANT qu'elle n'écrive quoi que ce soit : l'état laissé par
@@ -216,7 +256,22 @@ function enregistrer(changements) {
   return enFile(() => ecrireMaintenant(typeof changements === "function" ? changements() : changements));
 }
 
-async function ecrireMaintenant(changements) {
+async function ecrireMaintenant(aSigner) {
+  // v1.04 — 👥 Chaque écriture faite ici porte l'identifiant de cet appareil (qui a créé, qui a modifié en dernier) :
+  // dans un duo, c'est ce qui permet d'afficher « Sandra » à côté de ses opérations.
+  const changements = {}; // v1.04
+  for (const [t, objets] of Object.entries(aSigner)) { // v1.04
+    if (t === "parametres") { // v1.04
+      changements[t] = objets; // v1.04
+      continue; // v1.04
+    }
+    changements[t] = objets.map((o) => { // v1.04
+      const avant = etat[t].find((x) => x.id === o.id); // v1.04
+      // v1.04 — l'auteur d'origine est gardé, même si l'objet modifié a été fabriqué à partir d'une copie sans lui (ex. « Annuler »)
+      const base = avant?.cree_par && !o.cree_par ? { ...o, cree_par: avant.cree_par } : o; // v1.04
+      return C.signer(base, moi(), !avant); // v1.04
+    }); // v1.04
+  }
   await S.ecrire(changements);
   for (const [t, objets] of Object.entries(changements)) {
     if (t === "parametres") {
@@ -312,6 +367,7 @@ window.addEventListener("popstate", (e) => {
   while (etat.pile.length > (s.profondeur || 0)) {
     const parti = etat.pile.pop();
     if (parti.type === "saisie") etat.saisie = null;
+    if (parti.type === "reception" && !etat.meta && !etat.guide) etat.guide = parti.guide || nouveauGuide(); // v1.04 — appareil neuf : « Annuler » ramène au guide
     changement = true;
   }
   const vue = s.onglet || "accueil";
@@ -377,7 +433,7 @@ function rendreBandeaux() {
     if (etat.meta.exemple) {
       b.push(`<div class="bandeau bandeau-attention"><p>Ce sont des données d'exemple, inventées.</p><button type="button" class="btn" data-action="effacer-exemples">Effacer et commencer</button></div>`);
     }
-    if (!etat.reglages.appareil_principal) {
+    if (!etat.reglages.appareil_principal && !monDuo()) { // v1.04 — en duo, cet appareil reçoit les fichiers du duo : ce n'est plus une simple copie
       b.push(`<div class="bandeau"><p>Copie de consultation : notez vos opérations sur votre appareil principal, puis restaurez sa dernière sauvegarde ici.</p></div>`);
     }
     const rappel = rappelSauvegarde();
@@ -390,12 +446,14 @@ function rendreBandeaux() {
 
 function ligneOperationHTML(o, { plusieursComptes = C.comptesActifs(etat.comptes).length > 1 } = {}) {
   const avenir = o.date > etat.aujourdhui ? `<span class="etiquette etiquette-avenir">à venir</span>` : "";
+  const qui = auteurDe(o); // v1.04 — 👥 noté par l'autre personne du duo
+  const parQui = qui ? `<span class="etiquette etiquette-qui" title="Noté par ${esc(qui)}">${esc(qui)}</span>` : ""; // v1.04
   if (o.lien_virement) {
     const [de, vers] = jambesVirement(o.lien_virement);
     const titre = `${nomCompte(de?.compte)} → ${nomCompte(vers?.compte)}`;
     return `<button type="button" class="ligne-op" data-action="modifier-op" data-id="${esc(o.id)}">
       <span class="op-icone" aria-hidden="true">🔁</span>
-      <span class="op-texte"><span class="op-titre">${esc(titre)}</span><span class="op-sous-titre">${esc(o.libelle || "Virement entre mes comptes")}${avenir}</span></span>
+      <span class="op-texte"><span class="op-titre">${esc(titre)}</span><span class="op-sous-titre">${esc(o.libelle || "Virement entre mes comptes")}${avenir}${parQui}</span></span>
       <span class="montant op-montant m-virement">${esc(C.formaterEuros(Math.abs(o.montant)))}</span></button>`;
   }
   const cat = catParId.get(o.categorie);
@@ -405,7 +463,7 @@ function ligneOperationHTML(o, { plusieursComptes = C.comptesActifs(etat.comptes
   const cpt = cptParId.get(o.compte);
   const avantDepart = cpt && o.date < cpt.date_depart ? `<span class="etiquette" title="Déjà comprise dans le solde de départ du compte">avant le départ</span>` : "";
   const sous = o.libelle || o.tiers ? esc(nomCat) : "";
-  const ligne2 = sous || compte || avenir || avantDepart ? `<span class="op-sous-titre">${sous}${compte}${avenir}${avantDepart}</span>` : "";
+  const ligne2 = sous || compte || avenir || avantDepart || parQui ? `<span class="op-sous-titre">${sous}${parQui}${compte}${avenir}${avantDepart}</span>` : ""; // v1.04 — + qui l'a noté, juste après la catégorie
   return `<button type="button" class="ligne-op" data-action="modifier-op" data-id="${esc(o.id)}">
     <span class="op-icone" aria-hidden="true">${esc(cat?.icone ?? "❓")}</span>
     <span class="op-texte"><span class="op-titre">${esc(titre)}</span>${ligne2}</span>
@@ -419,13 +477,13 @@ function vueAccueil() {
   const p = periodeCourante();
   const m = C.resumePeriode(etat.operations, p, etat.aujourdhui);
   const plusieurs = r.lignes.length > 1;
-  const titreSolde = plusieurs ? "Solde total" : r.lignes[0]?.compte.nom ?? "Solde";
+  const titreSolde = plusieurs ? "Solde total" : r.lignes[0] ? nomCompteComplet(r.lignes[0].compte) : "Solde"; // v1.04 — + prénom si c'est le compte de l'autre
   const avenir = r.totalAVenir ? `<p class="solde-avenir">À venir : ${esc(C.formaterEuros(r.totalAVenir, { signe: true }))}</p>` : "";
   const comptes = plusieurs
     ? `<div class="bloc liste-comptes">${r.lignes
         .map(
           (l) => `<button type="button" class="ligne-compte" data-action="filtrer-compte" data-id="${esc(l.compte.id)}">
-        <span class="op-icone" aria-hidden="true">${esc(l.compte.icone || "🏦")}</span><span class="op-titre">${esc(l.compte.nom)}</span>${montantHTML(l.solde, { signe: false })}</button>`
+        <span class="op-icone" aria-hidden="true">${esc(l.compte.icone || "🏦")}</span><span class="op-titre">${esc(nomCompteComplet(l.compte))}</span>${montantHTML(l.solde, { signe: false })}</button>` // v1.04 — + prénom si c'est le compte de l'autre
         )
         .join("")}</div>`
     : "";
@@ -481,7 +539,7 @@ function vueOperations() {
   const choixCompte =
     comptes.length > 1
       ? `<select data-champ="filtre-compte" aria-label="Filtrer par compte"><option value="">Tous comptes</option>${comptes
-          .map((c) => `<option value="${esc(c.id)}"${f.compte === c.id ? " selected" : ""}>${esc(c.nom)}</option>`)
+          .map((c) => `<option value="${esc(c.id)}"${f.compte === c.id ? " selected" : ""}>${esc(nomCompteComplet(c))}</option>`) // v1.04
           .join("")}</select>`
       : "";
   const cats = etat.categories
@@ -575,7 +633,7 @@ function vueReglages() {
   const comptes = tous
     .map((c) => {
       const solde = C.soldeCompte(c, etat.operations, etat.aujourdhui);
-      return boutonReglage("modifier-compte", c.icone || "🏦", c.nom + (c.archive ? " (archivé)" : ""), C.formaterEuros(solde), `data-id="${esc(c.id)}"`);
+      return boutonReglage("modifier-compte", c.icone || "🏦", nomCompteComplet(c) + (c.archive ? " (archivé)" : ""), C.formaterEuros(solde), `data-id="${esc(c.id)}"`); // v1.04
     })
     .join("");
   const j = joursDepuisSauvegarde();
@@ -588,13 +646,12 @@ function vueReglages() {
     .join("");
   const installer = estInstallee()
     ? ""
-    : `<section class="section"><h2>Installer l'appli</h2><div class="bloc reglage"><p>${
-        etat.installation
-          ? "Elle aura son icône sur l'écran d'accueil et marchera sans réseau."
-          : estIPhone()
-            ? "Dans Safari : touchez Partager, puis « Sur l'écran d'accueil »."
-            : "Dans le menu du navigateur (⋮), choisissez « Installer l'application » ou « Ajouter à l'écran d'accueil »."
-      }</p>${etat.installation ? `<div class="actions"><button type="button" class="btn btn-principal" data-action="installer">📲 Installer l'appli</button></div>` : ""}</div></section>`;
+    : `<section class="section"><h2>Installer l'appli</h2><div class="bloc reglage"><p>${esc(texteInstallation())}</p>${etat.installation ? `<div class="actions"><button type="button" class="btn btn-principal" data-action="installer">📲 Installer l'appli</button></div>` : ""}</div></section>`; // v1.04 — texte adapté au téléphone ou au PC
+  const duo = monDuo(); // v1.04 — 👥
+  const autres = duo ? autresPrenoms(duo) : []; // v1.04
+  const echange = duo ? [duo.dernier_envoi, duo.derniere_reception].filter(Boolean).sort().pop() : null; // v1.04 — le plus récent des deux
+  const titreDuo = duo ? (autres.length ? `Mon duo avec ${autres.join(" et ")}` : "Mon duo") : "Tenir nos comptes à deux"; // v1.04
+  const sousTitreDuo = duo ? (echange ? `dernier échange : ${ilYa(echange)}` : "aucun échange pour l'instant") : "avec un proche, sans serveur : un simple fichier à s'envoyer"; // v1.04
   const erreurs = etat.erreurs.length
     ? `<p class="champ-erreur">Erreurs récentes :</p>${etat.erreurs.map((e) => `<p class="petit">${esc(e.quand)} : ${esc(e.message)}</p>`).join("")}`
     : "";
@@ -604,6 +661,7 @@ function vueReglages() {
   <div>
   <section class="section"><h2>Comptes</h2><div class="bloc">${comptes}${boutonReglage("ajouter-compte", "➕", "Ajouter un compte", "livret, espèces, autre banque…")}</div></section>
   <section class="section"><h2>Catégories</h2><div class="bloc">${boutonReglage("gerer-categories", "🏷️", "Gérer les catégories", "renommer, ajouter, archiver")}</div></section>
+  <section class="section"><h2>Duo</h2><div class="bloc">${boutonReglage("ouvrir-duo", "👥", titreDuo, sousTitreDuo)}</div></section><!-- v1.04 — 👥 tenir ses comptes à deux -->
   <section class="section"><h2>Partager et soutenir l'appli</h2><div class="bloc">${boutonReglage("ouvrir-partage", "🤝", "Envoyer l'appli à un proche", "un message tout prêt, ou un QR code à scanner")}${boutonReglage("ouvrir-avis", "💬", "Donner mon avis ou une idée", "pour améliorer les prochaines versions")}${boutonReglage("ouvrir-soutien", "☕", "Soutenir l'appli", "un petit don, si elle vous rend service")}</div></section><!-- v1.01 — 🤝 et pas 📤 : à ne pas confondre avec « Partager la sauvegarde », qui contient vos chiffres ; v1.02 — + 💬 avis et ☕ soutien -->
   <section class="section"><h2>Sauvegarde</h2>
     <div class="bloc">
@@ -661,6 +719,8 @@ function vueReglages() {
     <div class="bloc reglage">
       <p><strong>Ma Compta Perso</strong>, version ${VERSION}</p>
       <p>Vos données restent sur cet appareil : rien n'est envoyé sur Internet.</p>
+      ${duo ? `<p>En duo, elles partent seulement dans les fichiers que vous envoyez vous-même, par le moyen de votre choix.</p>` : ""}<!-- v1.04 -->
+
       <p>Logiciel gratuit, fourni tel quel. Faites des sauvegardes.</p>
       <p class="petit doux">${pluriel(nbOps, "opération enregistrée", "opérations enregistrées")}. Protection contre l'effacement automatique par le navigateur : ${etat.persistant ? "oui" : "non accordée (les sauvegardes n'en sont que plus importantes)"}.</p>
       ${erreurs}
@@ -687,7 +747,7 @@ function rendreCalque() {
   }
   calque.hidden = false;
   calque.inert = false;
-  const ecrans = { saisie: ecranSaisieHTML, compte: ecranCompteHTML, categories: ecranCategoriesHTML, categorie: ecranCategorieHTML, guide: ecranGuideHTML, partage: ecranPartageHTML, avis: ecranAvisHTML, soutien: ecranSoutienHTML }; // v1.01 — + l'écran « Partager l'appli » ; v1.02 — + « Donner mon avis » et « Soutenir l'appli »
+  const ecrans = { saisie: ecranSaisieHTML, compte: ecranCompteHTML, categories: ecranCategoriesHTML, categorie: ecranCategorieHTML, guide: ecranGuideHTML, partage: ecranPartageHTML, avis: ecranAvisHTML, soutien: ecranSoutienHTML, duo: ecranDuoHTML, reception: ecranReceptionHTML }; // v1.01 — + l'écran « Partager l'appli » ; v1.02 — + « Donner mon avis » et « Soutenir l'appli » ; v1.04 — + 👥 « Duo » et « Fichier reçu »
   calque.innerHTML = ecrans[haut.type](haut);
   calque.scrollTop = 0;
 }
@@ -777,7 +837,7 @@ function optionsComptes(selection, { exclure = null } = {}) {
   if (courant && !liste.includes(courant)) liste.push(courant); // un compte archivé reste choisi s'il l'était
   return liste
     .filter((c) => c.id !== exclure)
-    .map((c) => `<option value="${esc(c.id)}"${c.id === selection ? " selected" : ""}>${esc(c.icone || "🏦")} ${esc(c.nom)}</option>`)
+    .map((c) => `<option value="${esc(c.id)}"${c.id === selection ? " selected" : ""}>${esc(c.icone || "🏦")} ${esc(nomCompteComplet(c))}</option>`) // v1.04
     .join("");
 }
 
@@ -1452,7 +1512,349 @@ async function copierPaypal() { // v1.02
   }
 }
 
+/* ---------- 👥 v1.04 — Duo : tenir les mêmes comptes à deux ----------
+   Pas de serveur : chacun envoie un fichier à l'autre (WhatsApp, mail…), et l'appli qui le reçoit le FUSIONNE
+   (calcul.js : fusionnerDuo). On partage tout : comptes et opérations. Les réglages restent propres à chaque appareil. */
+
+function ecranDuoHTML(haut) { // v1.04
+  const duo = monDuo();
+  const entete = `<div class="ecran-entete"><button type="button" class="btn-icone" data-action="fermer" aria-label="Fermer">✕</button><h1 id="titre-duo">Duo</h1><span></span></div>`;
+  if (etat.meta?.exemple) {
+    return `<div class="ecran" role="dialog" aria-modal="true" aria-labelledby="titre-duo">${entete}
+      <div class="ecran-corps"><p class="champ">Le duo ne marche pas avec les données d'exemple (elles sont inventées). Effacez-les d'abord : bandeau de l'accueil, « Effacer et commencer ».</p></div></div>`;
+  }
+  if (haut.prenom === undefined) haut.prenom = etat.meta?.prenom ?? "";
+  const champPrenom = `<label class="champ"><span>Votre prénom</span><input type="text" data-champ="duo-prenom" value="${esc(haut.prenom)}" maxlength="${C.MAX_PRENOM}" placeholder="ex. Rocco" autocomplete="given-name" enterkeyhint="done" /><span class="champ-aide">Il s'affiche chez l'autre, à côté de vos opérations.</span></label>
+      <p class="champ-erreur" id="duo-erreur" hidden></p>`;
+  if (!duo) {
+    return `<div class="ecran" role="dialog" aria-modal="true" aria-labelledby="titre-duo">${entete}
+    <div class="ecran-corps">
+      <p class="champ">Tenez vos comptes à deux : ce que l'un note, l'autre le voit, après un simple échange de fichier.</p>
+      <div class="champ"><span>Comment ça marche</span>
+        <ol class="etapes-don">
+          <li>Vous créez le duo : vos données partent dans un fichier, que vous envoyez à votre proche (WhatsApp, mail…).</li>
+          <li>Il le reçoit dans son appli : vos comptes et les siens sont réunis.</li>
+          <li>Ensuite, chacun envoie ses nouveautés quand il veut : l'appli les ajoute, sans doublon et sans rien écraser.</li>
+        </ol>
+      </div>
+      <ul class="promesses champ">
+        <li><span aria-hidden="true">👥</span><span>Vous partagez tout : comptes et opérations. Chacun voit qui a noté quoi.</span></li>
+        <li><span aria-hidden="true">🔒</span><span>Aucun serveur : le fichier passe seulement par le moyen que vous choisissez. Envoyez-le en message privé : il contient tous vos chiffres.</span></li>
+      </ul>
+      ${champPrenom}
+      <div class="actions champ">
+        <button type="button" class="btn btn-principal" data-action="creer-duo">👥 Créer le duo et envoyer mes données</button>
+        <button type="button" class="btn" data-action="rejoindre-duo">📥 J'ai reçu un fichier de duo</button>
+      </div>
+    </div></div>`;
+  }
+  const membres = Object.entries(duo.membres || {})
+    .sort(([a], [b]) => Number(b === moi()) - Number(a === moi()))
+    .map(([id, m]) => {
+      const estMoi = id === moi();
+      const detail = estMoi ? "cet appareil" : m.vu_le ? `dernières nouvelles : ${dateHeure(m.vu_le)}` : "";
+      return `<li><span aria-hidden="true">👤</span><span><strong>${esc(m.prenom || "?")}</strong>${m.appareil ? ` · ${esc(m.appareil)}` : ""}${detail ? `<br /><span class="petit doux">${esc(detail)}</span>` : ""}</span></li>`;
+    })
+    .join("");
+  const envoi = duo.dernier_envoi ? `Dernier envoi : ${ilYa(duo.dernier_envoi)} (${dateHeure(duo.dernier_envoi)}).` : "Vous n'avez encore rien envoyé.";
+  return `<div class="ecran" role="dialog" aria-modal="true" aria-labelledby="titre-duo">${entete}
+    <div class="ecran-corps">
+      <div class="champ"><span>Dans ce duo</span><ul class="promesses">${membres}</ul></div>
+      <div class="actions champ">
+        <button type="button" class="btn btn-principal" data-action="envoyer-duo">📤 Envoyer mes données</button>
+        <button type="button" class="btn" data-action="recevoir-duo">📥 Recevoir un fichier</button>
+      </div>
+      <p class="champ champ-aide">${esc(envoi)} Envoyez le fichier en message privé : il contient tous vos chiffres.</p>
+      <p class="champ champ-aide">Sur Android (appli installée), on peut aussi recevoir directement : dans WhatsApp, appui long sur le fichier, Partager, puis « Ma Compta ».</p>
+      ${champPrenom}
+      ${etat.copieFusion ? `<div class="champ"><button type="button" class="btn btn-discret" data-action="annuler-fusion">🛟 Revenir à l'état d'avant la dernière réception</button></div>` : ""}
+      <div class="champ"><button type="button" class="btn btn-danger" data-action="quitter-duo">Quitter le duo</button></div>
+    </div></div>`;
+}
+
+function ecranReceptionHTML(haut) { // v1.04 — ce que contient le fichier reçu, et ce qui va changer ici, AVANT de l'ajouter
+  const titre = haut.erreur ? "Fichier non ajouté" : haut.rejoindre ? "Rejoindre un duo" : "Fichier reçu";
+  const entete = `<div class="ecran-entete"><button type="button" class="btn-icone" data-action="fermer" aria-label="Fermer">✕</button><h1 id="titre-reception">${titre}</h1><span></span></div>`;
+  if (haut.erreur) {
+    return `<div class="ecran" role="dialog" aria-modal="true" aria-labelledby="titre-reception">${entete}
+      <div class="ecran-corps"><p class="champ" id="reception-message">${esc(haut.erreur)}</p><p class="champ champ-aide">Rien n'a été modifié.</p></div>
+      <div class="ecran-pied"><button type="button" class="btn btn-principal" data-action="fermer">OK</button></div></div>`;
+  }
+  const f = haut.fichier;
+  const qui = f.de.prenom || f.de.appareil || "Votre proche";
+  const lignes = C.resumeBilan(haut.bilan);
+  const quoi = lignes.length
+    ? `<ul class="etapes-don" id="reception-bilan">${lignes.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>`
+    : `<p id="reception-bilan">Rien de nouveau : vous êtes déjà à jour.</p>`;
+  const avert = (haut.avertissements || []).map((a) => `<p class="champ petit avertissement">${esc(a)}</p>`).join("");
+  if (haut.rejoindre) {
+    const nbOps = f.operations.filter((o) => !o.supprime && (!o.lien_virement || o.montant < 0)).length; // un virement = une ligne
+    const nbComptes = f.comptes.filter((c) => !c.supprime).length;
+    return `<div class="ecran" role="dialog" aria-modal="true" aria-labelledby="titre-reception">${entete}
+    <div class="ecran-corps">
+      <div class="champ"><p id="reception-message"><strong>${esc(qui)}</strong> vous invite dans son duo.</p></div><!-- un <p> dans le bloc : le prénom en gras reste sur la même ligne que la phrase -->
+      <p class="champ">Vous allez tenir vos comptes à deux : vous partagerez TOUT, comptes et opérations. Les siens arrivent ici ; les vôtres arriveront chez ${esc(qui)} quand vous lui enverrez votre fichier.</p>
+      <div class="champ"><span>Dans son fichier (${esc(dateHeure(f.cree_le))})</span><p>${pluriel(nbComptes, "compte", "comptes")}, ${pluriel(nbOps, "opération", "opérations")}.</p></div>
+      <div class="champ"><span>Ce qui sera ajouté ici</span>${quoi}</div>
+      ${avert}
+      <label class="champ"><span>Votre prénom</span><input type="text" data-champ="reception-prenom" value="${esc(haut.prenom)}" maxlength="${C.MAX_PRENOM}" placeholder="ex. Sandra" autocomplete="given-name" enterkeyhint="done" /><span class="champ-aide">Il s'affichera chez ${esc(qui)}, à côté de vos opérations.</span></label>
+      <p class="champ-erreur" id="reception-erreur" hidden></p>
+    </div>
+    <div class="ecran-pied"><button type="button" class="btn" data-action="fermer">Annuler</button><button type="button" class="btn btn-principal" data-action="confirmer-reception">Rejoindre le duo</button></div></div>`;
+  }
+  return `<div class="ecran" role="dialog" aria-modal="true" aria-labelledby="titre-reception">${entete}
+    <div class="ecran-corps">
+      <div class="champ"><p id="reception-message">Fichier de <strong>${esc(qui)}</strong>, du ${esc(dateHeure(f.cree_le))}.</p></div>
+      <div class="champ"><span>Ce qui change ici</span>${quoi}</div>
+      ${avert}
+      ${lignes.length ? `<p class="champ champ-aide">Une copie de vos données d'avant est gardée : ⚙️ Réglages → Duo → 🛟.</p>` : ""}
+    </div>
+    <div class="ecran-pied">${lignes.length ? `<button type="button" class="btn" data-action="fermer">Annuler</button><button type="button" class="btn btn-principal" data-action="confirmer-reception">Ajouter ces changements</button>` : `<button type="button" class="btn btn-principal" data-action="confirmer-reception">OK</button>`}</div></div>`;
+}
+
+/** v1.04 — Le fichier de duo de cet appareil, et son nom. `donnees` : les données à mettre dedans (par défaut, celles de l'appli). */
+function fichierDuo(duo, prenom, donnees = etat) {
+  const f = C.construireFichierDuo(donnees, { duo, de: { appareil_id: moi(), prenom, appareil: etat.meta?.appareil || nomAppareilParDefaut() }, versionAppli: VERSION, maintenant: maintenant() });
+  return { contenu: JSON.stringify(f), nom: C.nomFichierDuo(prenom, etat.aujourdhui), cree_le: f.cree_le };
+}
+
+/** v1.04 — Envoie le fichier : feuille de partage sur téléphone (WhatsApp…), téléchargement sur PC.
+ *  `apres` (l'enregistrement de la date d'envoi…) ne se fait que si l'envoi a eu lieu. */
+async function livrerDuo({ contenu, nom }, apres) {
+  let r;
+  try {
+    if (pointeurTactile()) r = await partagerOuTelecharger(contenu, nom, "application/json");
+    else {
+      telecharger(contenu, nom, "application/json");
+      r = "telechargement";
+    }
+  } catch (e) {
+    if (e?.name === "AbortError") toast("Envoi annulé : rien n'est parti.");
+    else toast(`Envoi impossible : ${e.message}`, { erreur: true });
+    return;
+  }
+  await apres();
+  if (etat.pile[etat.pile.length - 1]?.type === "duo") rendreCalque();
+  else rafraichirVue();
+  toast(
+    r === "partage" ? "Fichier envoyé ✓ Votre proche le reçoit dans son appli : 📥 Recevoir (ou Partager → Ma Compta sur Android)." : `Fichier téléchargé (${nom}) : envoyez-le à votre proche en message privé (WhatsApp, mail…).`,
+    { duree: 9000 }
+  );
+}
+
+/** v1.04 — « Créer le duo et envoyer mes données ». Sans « await » avant l'envoi : la feuille de partage du téléphone
+ *  exige que ce soit la suite DIRECTE de votre toucher. Le duo n'est enregistré qu'une fois le fichier parti. */
+function creerDuo() {
+  const prenom = C.normaliserPrenom($('[data-champ="duo-prenom"]')?.value ?? "");
+  if (!prenom) return erreurChamp("duo-erreur", "Écrivez votre prénom : il s'affichera chez l'autre, à côté de vos opérations.");
+  if (!moi()) return erreurChamp("duo-erreur", "L'appli n'est pas encore prête : fermez cet écran et recommencez.");
+  const m = maintenant();
+  const duo = { id: nouvelId(), cree_le: m, membres: { [moi()]: { prenom, appareil: etat.meta.appareil || nomAppareilParDefaut(), vu_le: m } }, dernier_envoi: null, derniere_reception: null };
+  // Mes comptes et opérations notés avant la v1.04 n'ont pas d'auteur : ils deviennent les miens (sans changer leur date).
+  const signes = {};
+  for (const t of ["comptes", "operations"]) signes[t] = etat[t].filter((x) => !x.cree_par).map((x) => ({ ...x, cree_par: moi() }));
+  const remplacer = (liste, nouveaux) => liste.map((x) => nouveaux.find((y) => y.id === x.id) ?? x);
+  const donnees = { ...etat, comptes: remplacer(etat.comptes, signes.comptes), operations: remplacer(etat.operations, signes.operations) };
+  const fichier = fichierDuo(duo, prenom, donnees);
+  return livrerDuo(fichier, async () => {
+    await enFile(async () => {
+      await S.ecrire({ ...signes, parametres: { meta: { ...etat.meta, prenom, duo: { ...duo, dernier_envoi: fichier.cree_le } } } });
+      await chargerDonnees();
+    });
+    prevenirAutresFenetres();
+  });
+}
+
+/** v1.04 — « 📤 Envoyer mes données » (aussi proposé juste après une réception). Même règle : rien d'attendu avant l'envoi. */
+function envoyerDuo() {
+  const duo = monDuo();
+  if (!duo) return;
+  const prenom = etat.meta?.prenom ?? "";
+  const fichier = fichierDuo(duo, prenom);
+  return livrerDuo(fichier, async () => {
+    await enregistrer(() => ({ parametres: { meta: { ...etat.meta, duo: { ...etat.meta.duo, dernier_envoi: fichier.cree_le } } } }));
+  });
+}
+
+function choisirFichierDuo() { // v1.04
+  const champ = $("#fichier-duo");
+  champ.value = "";
+  champ.click();
+}
+
+/** v1.04 — Un fichier reçu (choisi, ou arrivé par « Partager ») : on le vérifie, on calcule ce qui changerait, on le montre.
+ *  Rien n'est écrit avant « Ajouter » / « Rejoindre ». */
+function preparerReception(texte) {
+  let obj = null;
+  try {
+    obj = JSON.parse(texte);
+  } catch {
+    /* illisible : message ci-dessous */
+  }
+  const v = obj ? C.verifierFichierDuo(obj) : { ok: false, erreur: "Ce fichier n'est pas un fichier de duo de Ma Compta Perso (ou il est abîmé)." };
+  let haut;
+  if (!v.ok) haut = { type: "reception", erreur: v.erreur };
+  else {
+    const f = v.fichier;
+    const duo = monDuo();
+    let erreur = "";
+    if (etat.meta?.exemple) erreur = "Vous êtes sur les données d'EXEMPLE. Effacez-les d'abord (bandeau de l'accueil, « Effacer et commencer »), puis recevez à nouveau le fichier.";
+    else if (moi() && f.de.appareil_id === moi()) erreur = "Ce fichier a été envoyé depuis cet appareil : il n'apporte rien de nouveau ici. Recevez plutôt celui de votre proche.";
+    else if (duo && duo.id !== f.duo.id) erreur = `Ce fichier vient d'un autre duo (celui de ${f.de.prenom || "quelqu'un d'autre"}). Pour le rejoindre, quittez d'abord votre duo actuel (⚙️ Réglages → Duo).`;
+    if (erreur) haut = { type: "reception", erreur };
+    else {
+      const apercu = C.fusionnerDuo(etat, f, { signerAnciens: duo ? null : moi() || "cet-appareil", maintenant: maintenant(), appareilId: moi() });
+      haut = { type: "reception", fichier: f, rejoindre: !duo, bilan: apercu.bilan, avertissements: v.avertissements, prenom: etat.meta?.prenom ?? "" };
+    }
+  }
+  if (etat.guide) {
+    lireGuide(); // ce qui était tapé dans le guide n'est pas perdu : on y revient si on annule
+    haut.guide = etat.guide;
+    etat.guide = null;
+  }
+  ouvrir(haut);
+}
+
+async function lireFichierDuo(fichier) { // v1.04
+  let texte = "";
+  try {
+    texte = await fichier.text();
+  } catch {
+    /* illisible : preparerReception le dira */
+  }
+  preparerReception(texte);
+}
+
+/** v1.04 — Un fichier arrivé par « Partager → Ma Compta » (Android) : le service worker l'a gardé de côté. */
+async function lireReceptionEnAttente() {
+  if (!("caches" in globalThis)) return;
+  const boite = await caches.open("reception-ma-compta");
+  const cle = new URL("reception-en-attente", document.baseURI).href;
+  const r = await boite.match(cle);
+  if (!r) {
+    toast("Aucun fichier n'est arrivé : réessayez, ou utilisez ⚙️ Réglages → Duo → 📥 Recevoir un fichier.", { erreur: true, duree: 8000 });
+    return;
+  }
+  const texte = await r.text();
+  await boite.delete(cle); // lu une seule fois
+  preparerReception(texte);
+}
+
+/** v1.04 — « Ajouter ces changements » / « Rejoindre le duo » : la fusion, en UNE opération (stockage.js), copie 🛟 comprise. */
+async function appliquerReception() {
+  const haut = etat.pile[etat.pile.length - 1];
+  if (haut?.type !== "reception" || !haut.fichier) return;
+  const f = haut.fichier;
+  let prenom = C.normaliserPrenom(etat.meta?.prenom ?? "");
+  if (haut.rejoindre) {
+    prenom = C.normaliserPrenom($('[data-champ="reception-prenom"]')?.value ?? haut.prenom ?? "");
+    if (!prenom) return erreurChamp("reception-erreur", "Écrivez votre prénom : il s'affichera chez votre proche, à côté de vos opérations.");
+  }
+  const m = maintenant();
+  const id = moi() || nouvelId(); // un appareil tout neuf (guide) reçoit son identifiant maintenant
+  const options = { signerAnciens: haut.rejoindre ? id : null, maintenant: m, appareilId: id };
+  const faireCopie = (local) =>
+    local.meta ? { sauvegarde: C.construireSauvegarde(local, { versionAppli: VERSION, appareil: local.meta.appareil || "", maintenant: m, exemple: Boolean(local.meta.exemple) }), meta: local.meta } : null;
+  const nouvelleMetaDuo = (metaActuelle) => {
+    const base = metaActuelle || nouvelleMeta(false);
+    const avant = base.duo && base.duo.id === f.duo.id ? base.duo : null;
+    const membres = C.fusionnerMembres(avant?.membres, f.membres, { [f.de.appareil_id]: { prenom: f.de.prenom, appareil: f.de.appareil, vu_le: f.cree_le } });
+    membres[id] = { prenom, appareil: base.appareil || nomAppareilParDefaut(), vu_le: m };
+    return { ...base, schema: C.SCHEMA, version_appli: VERSION, appareil_id: id, prenom, duo: { id: f.duo.id, cree_le: avant?.cree_le ?? f.duo.cree_le, membres, dernier_envoi: avant?.dernier_envoi ?? null, derniere_reception: m } };
+  };
+  let r;
+  try {
+    r = await enFile(() => S.fusionnerDansLaBase({ recu: f, options, faireCopie, nouvelleMeta: nouvelleMetaDuo }));
+  } catch (e) {
+    await alerte("Fichier non ajouté", `Rien n'a été modifié. Détail : ${e.message}`);
+    return;
+  }
+  prevenirAutresFenetres();
+  const qui = f.de.prenom || "votre proche";
+  const lignes = C.resumeBilan(r.bilan);
+  const debut = haut.rejoindre ? `Bienvenue dans le duo ✓ ` : `Fichier de ${qui} ajouté ✓ `;
+  const message = lignes.length ? `${debut}${lignes.join(", ")}.` : haut.rejoindre ? "Bienvenue dans le duo ✓" : `Fichier de ${qui} : rien de nouveau, vous étiez à jour.`;
+  await apresRestauration(message); // relit la base, ferme les écrans, revient à l'accueil
+  if (r.bilan.chezLuiManquants > 0) {
+    toast(`${message} ${qui} n'a pas encore vos derniers changements.`, { action: "📤 Lui envoyer", onAction: () => envoyerDuo(), duree: 12000 });
+  }
+}
+
+/** v1.04 — 🛟 Revenir à l'état d'avant le dernier fichier ajouté. Comme les autres retours : l'état actuel est gardé à son tour. */
+async function annulerFusion() {
+  const copie = await S.lireCopieSecurite("avant-fusion");
+  if (!copie) return;
+  const v = C.verifierSauvegarde(copie.contenu?.sauvegarde);
+  if (!v.ok) {
+    await alerte("Retour impossible", v.erreur);
+    return;
+  }
+  const nbOps = v.sauvegarde.operations.filter((o) => !o.supprime).length;
+  const actuelles = etat.operations.filter((o) => !o.supprime).length;
+  const ok = await confirmer({
+    titre: "Revenir à l'état d'avant la dernière réception ?",
+    textes: [
+      `Copie faite le ${dateHeure(copie.cree_le)}, juste avant d'ajouter le dernier fichier reçu : ${pluriel(nbOps, "opération", "opérations")} (aujourd'hui : ${actuelles}).`,
+      "Ce qui a été noté ou modifié ici depuis disparaîtra. Les données actuelles sont gardées à leur tour en copie de sécurité.",
+      "Attention : au prochain fichier reçu de votre duo, ses changements reviendront.",
+    ],
+    ok: "Revenir en arrière",
+    danger: true,
+  });
+  if (!ok) return;
+  const copieActuelle = { cle: "avant-restauration", contenu: { sauvegarde: sauvegardeActuelle(), meta: etat.meta } };
+  const ancienne = copie.contenu.meta || {};
+  const metaEnPlus = { schema: C.SCHEMA, version_appli: VERSION, derniere_sauvegarde: ancienne.derniere_sauvegarde ?? etat.meta?.derniere_sauvegarde ?? null };
+  try {
+    await appliquerSauvegarde(v.sauvegarde, metaEnPlus, copieActuelle); // tout ou rien ; le duo, lui, reste (meta de l'appareil)
+  } catch (e) {
+    await alerte("Retour impossible", `Rien n'a été modifié. Détail : ${e.message}`);
+    return;
+  }
+  await apresRestauration("Retour à l'état d'avant la dernière réception ✓");
+}
+
+async function quitterDuo() { // v1.04 — rien n'est effacé : on arrête seulement d'échanger
+  if (!monDuo()) return;
+  const ok = await confirmer({
+    titre: "Quitter le duo ?",
+    textes: [
+      "Vous n'ajouterez plus les fichiers de votre proche, et il ne pourra plus ajouter les vôtres.",
+      "Rien n'est effacé : toutes les opérations restent ici, les vôtres comme les siennes.",
+    ],
+    ok: "Quitter le duo",
+    danger: true,
+  });
+  if (!ok) return;
+  await enregistrer(() => ({ parametres: { meta: { ...etat.meta, duo: null } } }));
+  rendreCalque();
+  rafraichirVue();
+  toast("Vous avez quitté le duo.");
+}
+
+async function changerPrenomDuo(el) { // v1.04 — le prénom est celui du message de partage aussi (une seule valeur)
+  const prenom = C.normaliserPrenom(el.value);
+  el.value = prenom;
+  const haut = etat.pile[etat.pile.length - 1];
+  if (haut?.type === "duo") haut.prenom = prenom;
+  const duo = monDuo();
+  if (!duo || !prenom) return; // hors duo : il sera enregistré à la création du duo
+  const membres = { ...duo.membres, [moi()]: { ...(duo.membres?.[moi()] ?? {}), prenom, appareil: etat.meta.appareil || nomAppareilParDefaut(), vu_le: maintenant() } };
+  await enregistrer(() => ({ parametres: { meta: { ...etat.meta, prenom, duo: { ...etat.meta.duo, membres } } } }));
+  toast("Prénom enregistré ✓ Il partira dans votre prochain fichier.");
+}
+
 /* ---------- 👋 Guide du 1er lancement ---------- */
+
+/** v1.04 — Comment installer l'appli, selon l'appareil (le même texte dans le guide et dans les Réglages).
+ *  Sur PC, pas d'« écran d'accueil » : l'appli a sa propre fenêtre et son icône (menu Démarrer sur Windows). */
+function texteInstallation() {
+  const pc = !pointeurTactile() && !estIPhone();
+  if (etat.installation) return pc ? "Elle aura sa propre fenêtre et son icône (menu Démarrer sur Windows), et marchera sans réseau." : "Elle aura son icône sur l'écran d'accueil et marchera sans réseau.";
+  if (estIPhone()) return "Dans Safari : touchez Partager, puis « Sur l'écran d'accueil ».";
+  if (pc) return "Cliquez sur l'icône d'installation, à droite dans la barre d'adresse de Chrome ou d'Edge (ou cherchez « Installer » dans le menu du navigateur). Elle aura sa propre fenêtre et son icône, et marchera sans réseau.";
+  return "Dans le menu du navigateur (⋮), choisissez « Installer l'application » ou « Ajouter à l'écran d'accueil ».";
+}
 
 function nouveauGuide() {
   return { etape: 0, nom: "Compte courant", type: "courant", solde: "", date: etat.aujourdhui, jour: 1, erreur: "" };
@@ -1490,6 +1892,7 @@ function ecranGuideHTML() {
         <button type="button" class="btn btn-principal btn-large" data-action="guide-suivant">Commencer</button>
         <button type="button" class="btn btn-large" data-action="guide-exemples">▶ Essayer avec des exemples</button>
         <button type="button" class="btn btn-discret btn-large" data-action="restaurer">J'ai une sauvegarde : la restaurer</button>
+        <button type="button" class="btn btn-discret btn-large" data-action="rejoindre-duo">👥 J'ai reçu un fichier de duo</button><!-- v1.04 — rejoindre les comptes d'un proche -->
         ${etat.copieRestauration ? `<button type="button" class="btn btn-discret btn-large" data-action="annuler-restauration">🛟 Revenir à l'état d'avant la dernière restauration</button>` : ""}
         ${etat.copieMiseAJour ? `<button type="button" class="btn btn-discret btn-large" data-action="revenir-avant-maj">🛟 Revenir à l'état d'avant la mise à jour</button>` : ""}<!-- v1.02 — le cas grave : une mise à jour qui aurait tout effacé ramène ici -->
       </div>
@@ -1541,9 +1944,9 @@ function ecranGuideHTML() {
   }
   let install;
   if (estInstallee()) install = `<p class="guide-texte">✓ C'est déjà fait : l'appli est installée.</p>`;
-  else if (etat.installation) install = `<p class="guide-texte">Elle aura son icône sur l'écran d'accueil et marchera sans réseau.</p><div class="champ"><button type="button" class="btn btn-principal" data-action="installer">📲 Installer l'appli</button></div>`;
-  else if (estIPhone()) install = `<p class="guide-texte">Dans Safari : touchez Partager, puis « Sur l'écran d'accueil ». Sur iPhone, c'est important : une page non installée peut voir ses données effacées après 7 jours sans visite.</p>`;
-  else install = `<p class="guide-texte">Dans le menu du navigateur (⋮), choisissez « Installer l'application » ou « Ajouter à l'écran d'accueil ». Elle aura son icône et marchera sans réseau.</p>`;
+  else if (etat.installation) install = `<p class="guide-texte">${esc(texteInstallation())}</p><div class="champ"><button type="button" class="btn btn-principal" data-action="installer">📲 Installer l'appli</button></div>`; // v1.04 — texte adapté au PC
+  else if (estIPhone()) install = `<p class="guide-texte">${esc(texteInstallation())} Sur iPhone, c'est important : une page non installée peut voir ses données effacées après 7 jours sans visite.</p>`; // v1.04
+  else install = `<p class="guide-texte">${esc(texteInstallation())}${pointeurTactile() ? " Elle aura son icône et marchera sans réseau." : ""}</p>`; // v1.04 — sur PC : la barre d'adresse, pas le menu
   return `<div class="ecran" role="dialog" aria-modal="true" aria-labelledby="titre-guide">
     <div class="guide-corps">
       ${etapes}
@@ -1577,11 +1980,12 @@ async function terminerGuide() {
   const g = etat.guide;
   const m = maintenant();
   const type = C.TYPES_COMPTE.find((t) => t.id === g.type) ?? C.TYPES_COMPTE[0];
-  const compte = { id: nouvelId(), nom: g.nom.trim(), type: type.id, solde_depart: C.texteVersCentimes(g.solde.trim() || "0"), date_depart: g.date, icone: type.icone, couleur: null, ordre: 0, archive: false, cree_le: m, modifie_le: m, supprime: false };
+  const meta = nouvelleMeta(false); // v1.04 — créée avant le compte : son auteur, c'est cet appareil
+  const compte = C.signer({ id: nouvelId(), nom: g.nom.trim(), type: type.id, solde_depart: C.texteVersCentimes(g.solde.trim() || "0"), date_depart: g.date, icone: type.icone, couleur: null, ordre: 0, archive: false, cree_le: m, modifie_le: m, supprime: false }, meta.appareil_id, true); // v1.04 — signé
   const reglages = { ...etat.reglages, jour_debut_mois: g.jour, dernier_compte: compte.id };
   try {
     await enFile(async () => {
-      await S.ecrire({ comptes: [compte], categories: C.categoriesParDefaut(m), parametres: { meta: nouvelleMeta(false), reglages } });
+      await S.ecrire({ comptes: [compte], categories: C.categoriesParDefaut(m), parametres: { meta, reglages } }); // v1.04 — la meta créée plus haut
       await chargerDonnees();
     });
     prevenirAutresFenetres();
@@ -1745,6 +2149,7 @@ async function restaurerDepuisFichier(fichier) {
   const nbComptes = s.comptes.filter((c) => !c.supprime).length;
   const textes = [`Sauvegarde du ${dateHeure(s.cree_le)}${s.appareil ? ` (${s.appareil})` : ""} : ${pluriel(nbComptes, "compte", "comptes")}, ${pluriel(nbOps, "opération", "opérations")}.`];
   if (etat.meta) textes.push("Elle va REMPLACER toutes les données de cet appareil. Une copie de sécurité de l'état actuel est gardée : vous pourrez revenir en arrière.");
+  if (monDuo()) textes.push("👥 Vous êtes en duo : ce que votre proche a noté (et ce que vous lui avez déjà envoyé) reviendra au prochain fichier reçu de lui."); // v1.04 — la restauration ne « retire » rien chez l'autre
   if (s.anonyme) textes.push("⚠️ Cette sauvegarde est ANONYMISÉE : libellés, notes et noms de comptes ont été remplacés. Ce n'est sans doute pas celle que vous voulez.");
   if (s.exemple) textes.push("⚠️ Cette sauvegarde contient les données d'EXEMPLE (inventées), pas de vrais chiffres. Ce n'est sans doute pas celle que vous voulez.");
   textes.push(...v.avertissements);
@@ -2008,6 +2413,14 @@ const ACTIONS = {
   "ouvrir-soutien": () => ouvrir({ type: "soutien" }), // v1.02
   "copier-paypal": () => copierPaypal(), // v1.02
   "revenir-avant-maj": () => revenirAvantMiseAJour(), // v1.02
+  "ouvrir-duo": () => ouvrir({ type: "duo" }), // v1.04 — 👥
+  "creer-duo": () => creerDuo(), // v1.04 — sans « async » avant l'envoi : la feuille de partage exige un geste récent
+  "envoyer-duo": () => envoyerDuo(), // v1.04 — idem
+  "recevoir-duo": () => choisirFichierDuo(), // v1.04
+  "rejoindre-duo": () => choisirFichierDuo(), // v1.04 — depuis le guide ou l'écran Duo
+  "confirmer-reception": () => appliquerReception(), // v1.04
+  "annuler-fusion": () => annulerFusion(), // v1.04
+  "quitter-duo": () => quitterDuo(), // v1.04
   "effacer-exemples": () => effacerExemples(),
   "sauvegarde-rapide": () => sauvegardeRapide(),
   "sauvegarder-fichier": () => sauvegarderFichier(),
@@ -2082,6 +2495,14 @@ const SUR_INPUT = {
     if (haut?.type === "avis") haut.texte = el.value; // v1.02
     majAvis(); // v1.02
   },
+  "duo-prenom": (el) => { // v1.04 — gardé dans l'écran ouvert : rien de perdu s'il est redessiné
+    const haut = etat.pile[etat.pile.length - 1]; // v1.04
+    if (haut?.type === "duo") haut.prenom = el.value; // v1.04
+  },
+  "reception-prenom": (el) => { // v1.04
+    const haut = etat.pile[etat.pile.length - 1]; // v1.04
+    if (haut?.type === "reception") haut.prenom = el.value; // v1.04
+  },
 };
 
 const SUR_CHANGE = {
@@ -2117,6 +2538,7 @@ const SUR_CHANGE = {
     el.value = prenom; // v1.01
     await changerMeta({ prenom }); // v1.01
   },
+  "duo-prenom": (el) => changerPrenomDuo(el), // v1.04
 };
 
 function installerEcouteurs() {
@@ -2162,6 +2584,10 @@ function installerEcouteurs() {
     const f = e.target.files?.[0];
     if (f) restaurerDepuisFichier(f).catch(signalerErreur);
   });
+  $("#fichier-duo").addEventListener("change", (e) => { // v1.04 — 👥 un fichier de duo choisi à la main
+    const f = e.target.files?.[0]; // v1.04
+    if (f) lireFichierDuo(f).catch(signalerErreur); // v1.04
+  }); // v1.04
 
   // Clavier (PC) : chiffres, virgule, effacement, Entrée, Échap.
   document.addEventListener("keydown", (e) => {
@@ -2317,7 +2743,15 @@ async function demarrer() {
   }
   appliquerAffichage();
   const raccourci = new URLSearchParams(location.search).get("saisie"); // raccourcis de l'icône : « ➖ Dépense », « ➕ Entrée »
+  const reception = new URLSearchParams(location.search).has("reception"); // v1.04 — 👥 un fichier arrivé par « Partager → Ma Compta »
   history.replaceState({ onglet: "accueil", profondeur: 0 }, "", location.pathname);
+  if (etat.meta && !etat.meta.appareil_id) { // v1.04 — 1er lancement de la v1.04 sur cet appareil : il reçoit son identifiant (duo)
+    try {
+      await enregistrer(() => ({ parametres: { meta: { ...etat.meta, appareil_id: etat.meta.appareil_id ?? nouvelId() } } })); // v1.04
+    } catch (e) {
+      signalerErreur(e); // v1.04 — sans identifiant, l'appli marche ; seul le duo attendra le prochain lancement
+    }
+  }
   if (!etat.meta) etat.guide = nouveauGuide();
   try {
     rendreTout();
@@ -2327,6 +2761,7 @@ async function demarrer() {
     return;
   }
   if (etat.meta && (raccourci === "depense" || raccourci === "entree")) ouvrirSaisie({ sens: raccourci === "entree" ? "revenu" : "depense" });
+  if (reception) lireReceptionEnAttente().catch(signalerErreur); // v1.04
   if (etat.meta) demanderPersistance();
   enregistrerServiceWorker();
 }

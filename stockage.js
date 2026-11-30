@@ -3,7 +3,7 @@
 // Pourquoi à part : l'interface (app.js) ne parle jamais directement à IndexedDB, et le calcul (calcul.js) non plus.
 // Les données ne quittent JAMAIS l'appareil : aucun envoi sur Internet ici (ni ailleurs).
 
-import { SCHEMA, TABLES, migrer } from "./calcul.js";
+import { SCHEMA, TABLES, migrer, fusionnerDuo } from "./calcul.js"; // v1.04 — + la fusion du duo
 
 const NOM_BASE = "ma-compta";
 // Version de la STRUCTURE IndexedDB (les tables). Rien à voir avec le n° de format des données (SCHEMA).
@@ -180,6 +180,60 @@ export function ecrireCopieEtMeta(copie, meta) {
     tx.objectStore(SECURITE).put({ cle: copie.cle, cree_le: new Date().toISOString(), contenu: copie.contenu }, copie.cle);
     tx.objectStore(PARAMETRES).put(meta, "meta");
   });
+}
+
+/* ------------------------- v1.04 — 👥 Duo ------------------------- */
+
+/** v1.04 — Fusion d'un fichier de duo, en UNE transaction : lecture de la base, fusion (calcul.js), copie de sécurité de
+ *  l'état d'avant (« avant-fusion »), écriture des seuls objets qui changent, et la « meta » (membres du duo, date).
+ *  Pourquoi tout dans la même transaction : c'est tout ou rien (si l'écriture échoue, rien n'a changé, pas même la copie),
+ *  et aucune autre fenêtre ne peut écrire entre la lecture et l'écriture (elle attend son tour) : rien ne se perd.
+ *  faireCopie(local) → contenu de la copie (ou null : appareil encore vide) ; nouvelleMeta(metaActuelle) → la nouvelle meta. */
+export async function fusionnerDansLaBase({ recu, options, faireCopie, nouvelleMeta }) {
+  let erreur = null;
+  try {
+    return await transaction([...TABLES, PARAMETRES, SECURITE], "readwrite", (tx) => {
+      const res = { bilan: null, meta: null };
+      const local = {};
+      let attendus = TABLES.length + 2;
+      const lu = () => {
+        attendus -= 1;
+        if (attendus > 0) return;
+        try {
+          const f = fusionnerDuo(local, recu, options);
+          const copie = faireCopie(local);
+          if (copie) tx.objectStore(SECURITE).put({ cle: "avant-fusion", cree_le: new Date().toISOString(), contenu: copie }, "avant-fusion");
+          for (const [t, objets] of Object.entries(f.ecrire)) {
+            const table = tx.objectStore(t);
+            for (const o of objets) table.put(o);
+          }
+          res.meta = nouvelleMeta(local.meta);
+          tx.objectStore(PARAMETRES).put(res.meta, "meta");
+          res.bilan = f.bilan;
+        } catch (e) {
+          erreur = e; // la vraie raison, rendue à l'appelant (l'annulation, elle, ne la connaît pas)
+          tx.abort();
+        }
+      };
+      for (const t of TABLES) {
+        const r = tx.objectStore(t).getAll();
+        r.onsuccess = () => {
+          local[t] = r.result;
+          lu();
+        };
+      }
+      for (const cle of ["meta", "reglages"]) {
+        const r = tx.objectStore(PARAMETRES).get(cle);
+        r.onsuccess = () => {
+          local[cle] = r.result ?? null;
+          lu();
+        };
+      }
+      return res;
+    });
+  } catch (e) {
+    throw erreur || e;
+  }
 }
 
 /* ------------------------- Migrations ------------------------- */

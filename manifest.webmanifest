@@ -29,5 +29,13 @@
       "url": "./?saisie=entree",
       "icons": [{ "src": "icones/raccourci-entree-96.png", "sizes": "96x96", "type": "image/png" }]
     }
-  ]
+  ],
+  "share_target": {
+    "action": "./recevoir",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [{ "name": "fichier", "accept": ["text/plain", "application/json", ".txt", ".json"] }]
+    }
+  }
 }

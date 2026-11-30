@@ -3,7 +3,10 @@
 // ⚠️ Le n° de CACHE change à CHAQUE livraison (même si rien d'autre ne bouge ici) :
 // c'est ce changement qui prévient le téléphone qu'une nouvelle version existe.
 
-const CACHE = "ma-compta-v1.03"; // v1.03 — nouveau n° : c'est lui qui signale la nouvelle version aux téléphones
+const CACHE = "ma-compta-v1.04"; // v1.04 — nouveau n° : c'est lui qui signale la nouvelle version aux téléphones
+// v1.04 — 👥 Un fichier de duo reçu par « Partager → Ma Compta » (Android), gardé ici le temps que l'appli le lise.
+// Nom qui ne commence PAS par « ma-compta- » : le ménage des anciennes versions (activate) ne doit pas l'effacer.
+const RECEPTION = "reception-ma-compta";
 const FICHIERS = [
   "./",
   "index.html",
@@ -42,10 +45,32 @@ self.addEventListener("message", (e) => {
   if (e.data && e.data.type === "MISE_A_JOUR") self.skipWaiting();
 });
 
+/** v1.04 — 👥 « Partager » → « Ma Compta » depuis WhatsApp, Drive, Fichiers… (Android, appli installée) : le système
+ *  envoie le fichier ici (déclaré dans le manifeste, « share_target »). On le garde de côté, sur l'appareil, puis on ouvre
+ *  l'appli, qui le lit et propose de l'ajouter. Rien ne part sur Internet. */
+async function recevoirPartage(req) {
+  try {
+    const donnees = await req.formData();
+    const fichier = donnees.get("fichier");
+    if (fichier && typeof fichier.text === "function") {
+      const boite = await caches.open(RECEPTION);
+      const cle = new URL("reception-en-attente", self.registration.scope).href;
+      await boite.put(cle, new Response(await fichier.text(), { headers: { "Content-Type": "text/plain; charset=utf-8" } }));
+    }
+  } catch {
+    /* rien de lisible : l'appli dira qu'aucun fichier n'est arrivé */
+  }
+  return Response.redirect(new URL("./?reception=1", self.registration.scope).href, 303);
+}
+
 self.addEventListener("fetch", (e) => {
   const req = e.request;
+  const url = new URL(req.url); // v1.04 — lue avant : la réception d'un fichier partagé est un envoi (POST), pas une lecture
+  if (req.method === "POST" && url.origin === self.location.origin && url.pathname.endsWith("/recevoir")) { // v1.04
+    e.respondWith(recevoirPartage(req)); // v1.04
+    return;
+  }
   if (req.method !== "GET") return;
-  const url = new URL(req.url);
   if (url.origin !== self.location.origin) return; // rien d'extérieur de toute façon (la page l'interdit)
   e.respondWith(
     (async () => {

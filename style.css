@@ -672,10 +672,11 @@ body.calque-ouvert {
 }
 
 .op-sous-titre {
-  display: block;
+  display: -webkit-box; /* v1.04 — 2 lignes au plus (au lieu d'une coupée par « … ») : en duo, le prénom et le compte restent visibles */
+  -webkit-box-orient: vertical; /* v1.04 */
+  -webkit-line-clamp: 2; /* v1.04 */
+  line-clamp: 2; /* v1.04 */
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .op-titre {
@@ -714,6 +715,12 @@ body.calque-ouvert {
 .etiquette-avenir {
   background: var(--attention-fond);
   color: var(--attention);
+}
+
+/* v1.04 — 👥 Duo : le prénom de l'autre, à côté de ce qu'il a noté (couleurs déjà mesurées : texte bleu sur bleu pâle) */
+.etiquette-qui {
+  background: var(--bleu-pale);
+  color: var(--bleu);
 }
 
 /* ============================== STATS ============================== */
@@ -1422,6 +1429,16 @@ textarea {
 .promesses li span:first-child {
   font-size: 1.35rem;
   line-height: 1.2;
+}
+
+/* v1.04 — 👥 Duo : la même liste (icône + texte), dans un écran : moins d'espace au-dessus */
+.champ > .promesses,
+.promesses.champ {
+  margin-top: 0.9rem;
+}
+
+.champ > span:first-child + .promesses {
+  margin-top: 0.15rem;
 }
 
 .logo-guide {
