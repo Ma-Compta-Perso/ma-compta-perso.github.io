@@ -3,6 +3,7 @@
 // Le fichier se relance tout seul dans 3 fuseaux horaires (Guadeloupe, Paris, UTC) :
 // le calcul doit donner EXACTEMENT les mêmes résultats partout.
 // Données de test FABRIQUÉES ici, jamais de vraies données.
+// v1.06 — + les périodes (Mois, Année, Tout, Du … au), le filtre Entrées / Sorties, le détail du capital.
 // v1.04 — + le duo : format 2 (migration), fusion (même résultat partout), fichier de duo, membres, auteur affiché.
 
 import assert from "node:assert/strict";
@@ -329,6 +330,163 @@ test("recherche : sans accents, dans le libellé, la catégorie, le montant", ()
   assert.deepEqual(f(""), ["1", "2"]);
   assert.deepEqual(f("", { categorie: "def-energie" }), ["1"]);
   assert.deepEqual(f("zzz"), []);
+});
+
+/* ------------------------- v1.06 — Périodes, filtre Entrées / Sorties, détail du capital ------------------------- */
+
+test("v1.06 — période choisie : Mois (par défaut), Année, Tout, Du … au", () => {
+  const ctx = { aujourdhui: "2026-12-15", jourDebut: 1, operations: [] };
+  const m = C.periodeChoisie({}, ctx); // rien de choisi : le mois en cours, comme avant
+  assert.equal(m.mode, "mois");
+  assert.deepEqual([m.debut, m.fin], ["2026-12-01", "2026-12-31"]);
+  assert.equal(C.periodeChoisie({ mode: "n'importe quoi" }, ctx).mode, "mois");
+  const mai = C.moisVoisin(m, -7, 1);
+  assert.deepEqual(C.periodeChoisie({ mode: "mois", mois: mai }, ctx), { ...mai, mode: "mois" });
+  const paie = C.periodeChoisie({ mode: "mois" }, { ...ctx, jourDebut: 28 }); // jour de paie : le mois de budget
+  assert.deepEqual([paie.debut, paie.fin], ["2026-11-28", "2026-12-27"]);
+  const a = C.periodeChoisie({ mode: "annee" }, ctx);
+  assert.deepEqual([a.a, a.debut, a.fin], [2026, "2026-01-01", "2026-12-31"]);
+  assert.deepEqual(C.periodeChoisie({ mode: "annee", annee: 2025 }, ctx).fin, "2025-12-31");
+  assert.equal(C.periodeChoisie({ mode: "annee", annee: 1700 }, ctx).a, 1900); // années hors limites : ramenées
+  assert.equal(C.periodeChoisie({ mode: "annee", annee: 9999 }, ctx).a, 2999);
+  const plage = C.periodeChoisie({ mode: "plage", du: "2026-03-10", au: "2026-01-05" }, ctx); // dans le désordre
+  assert.deepEqual([plage.debut, plage.fin], ["2026-01-05", "2026-03-10"]);
+  const illisible = C.periodeChoisie({ mode: "plage", du: "2026-02-30", au: null }, ctx);
+  assert.deepEqual([illisible.debut, illisible.fin], ["2026-12-15", "2026-12-15"]);
+  assert.deepEqual(C.MODES_PERIODE.map((x) => x.id), ["mois", "annee", "tout", "plage"]);
+});
+
+test("v1.06 — période « Tout » : de la 1re à la dernière opération, aujourd'hui compris ; supprimées ignorées", () => {
+  const ops = [
+    op("1", "2026-01-12", 150000),
+    op("2", "2026-11-20", -4230),
+    op("3", "2025-06-01", -100, "A", { supprime: true }), // supprimée : ne recule pas le début
+  ];
+  assert.deepEqual(C.bornesOperations(ops), { debut: "2026-01-12", fin: "2026-11-20" });
+  assert.equal(C.bornesOperations([]), null);
+  assert.equal(C.bornesOperations([op("x", "2026-01-01", 1, "A", { supprime: true })]), null);
+  const t = C.periodeChoisie({ mode: "tout" }, { aujourdhui: "2026-12-15", operations: ops });
+  assert.deepEqual([t.debut, t.fin, t.vide], ["2026-01-12", "2026-12-15", false]); // jusqu'à aujourd'hui
+  const futur = C.periodeChoisie({ mode: "tout" }, { aujourdhui: "2026-12-15", operations: [...ops, op("4", "2027-01-05", -900)] });
+  assert.equal(futur.fin, "2027-01-05"); // une opération à venir prolonge la période
+  const rien = C.periodeChoisie({ mode: "tout" }, { aujourdhui: "2026-12-15", operations: [] });
+  assert.deepEqual([rien.debut, rien.fin, rien.vide], ["2026-12-15", "2026-12-15", true]);
+});
+
+test("v1.06 — titres des périodes : « 2026 », « Depuis le début », « Du … au … » avec l'année", () => {
+  const ctx = { aujourdhui: "2026-12-15", operations: [op("1", "2026-01-12", 100)] };
+  assert.equal(C.titrePeriodeChoisie(C.periodeChoisie({ mode: "mois" }, ctx)), "Décembre 2026");
+  assert.equal(C.titrePeriodeChoisie(C.periodeChoisie({ mode: "annee" }, ctx)), "2026");
+  assert.equal(C.titrePeriodeChoisie(C.periodeChoisie({ mode: "tout" }, ctx)), "Depuis le début");
+  assert.equal(espaces(C.titrePeriodeChoisie(C.periodeChoisie({ mode: "plage", du: "2026-01-12", au: "2026-12-15" }, ctx))), "Du 12 janv. 2026 au 15 déc. 2026");
+  assert.equal(espaces(C.texteDuAu("2026-12-15", "2026-12-15")), "Le 15 déc. 2026");
+  assert.equal(espaces(C.dateAvecAnnee("2026-11-11")), "11 nov. 2026");
+  assert.equal(espaces(C.titrePeriodeChoisie(C.periodeChoisie({ mode: "mois" }, { ...ctx, jourDebut: 28 }), 28)), "Décembre 2026 · 28 nov. → 27 déc.");
+});
+
+test("v1.06 — une année = la somme de ses 12 mois (mêmes définitions partout)", () => {
+  const ops = [];
+  for (let m = 1; m <= 12; m += 1) {
+    const mm = String(m).padStart(2, "0");
+    ops.push(op(`s${m}`, `2026-${mm}-03`, 145000 + m), op(`c${m}`, `2026-${mm}-28`, -(9000 + m * 7)));
+    ops.push(op(`v${m}a`, `2026-${mm}-10`, -20000, "A", { lien_virement: `L${m}` }), op(`v${m}b`, `2026-${mm}-10`, 20000, "B", { lien_virement: `L${m}` }));
+  }
+  ops.push(op("avant", "2025-12-31", 99999), op("apres", "2027-01-01", -88888));
+  const an = C.resumePeriode(ops, C.periodeChoisie({ mode: "annee", annee: 2026 }, { aujourdhui: "2026-12-31" }), "2026-12-31");
+  let entrees = 0;
+  let sorties = 0;
+  for (let m = 1; m <= 12; m += 1) {
+    const r = C.resumePeriode(ops, C.periodeDuMois(2026, m, 1), "2026-12-31");
+    entrees += r.entrees;
+    sorties += r.sorties;
+  }
+  assert.deepEqual([an.entrees, an.sorties], [entrees, sorties]);
+  assert.equal(an.entrees, 12 * 145000 + 78); // virements exclus, bornes respectées
+});
+
+test("v1.06 — filtre Entrées / Sorties : sans les virements entre mes comptes", () => {
+  const ops = [
+    op("e", "2026-12-02", 145000, "A", { libelle: "Salaire" }),
+    op("s", "2026-12-05", -4230, "A", { libelle: "Courses" }),
+    op("v1", "2026-12-06", -20000, "A", { lien_virement: "L" }),
+    op("v2", "2026-12-06", 20000, "B", { lien_virement: "L" }),
+  ];
+  const f = (filtres) => C.filtrerOperations(ops, filtres).map((o) => o.id);
+  assert.deepEqual(f({ sens: "entrees" }), ["e"]);
+  assert.deepEqual(f({ sens: "sorties" }), ["s"]);
+  assert.deepEqual(f({ sens: "" }), ["e", "s", "v1", "v2"]);
+  assert.deepEqual(f({}), ["e", "s", "v1", "v2"]);
+  assert.deepEqual(f({ sens: "entrees", texte: "courses" }), []);
+  assert.deepEqual(f({ sens: "sorties", compte: "B" }), []);
+  // Les totaux de la liste filtrée = les totaux Entrées / Sorties de la période (mêmes définitions)
+  const p = { debut: "2026-12-01", fin: "2026-12-31" };
+  const tous = C.resumePeriode(ops, p, "2026-12-15");
+  assert.equal(C.resumePeriode(C.filtrerOperations(ops, { sens: "entrees" }), p, "2026-12-15").entrees, tous.entrees);
+  assert.equal(C.resumePeriode(C.filtrerOperations(ops, { sens: "sorties" }), p, "2026-12-15").sorties, tous.sorties);
+});
+
+test("v1.06 — opérations d'avant le départ : comptées dans la période, signalées (pas dans le capital)", () => {
+  const cpts = [compteA, { ...compteB, date_depart: "2026-12-01" }]; // A part du 01/10, B du 01/12
+  const ops = [
+    op("1", "2026-01-12", 150000, "A"), // avant le départ de A
+    op("2", "2026-09-30", -2000, "A"), // avant le départ de A
+    op("3", "2026-10-01", -3000, "A"), // le jour du départ : compte dans le solde
+    op("4", "2026-11-15", 7000, "B"), // avant le départ de B
+    op("5", "2026-09-01", -500, "A", { supprime: true }), // supprimée
+    op("6", "2026-09-02", -600, "A", { lien_virement: "L" }), // virement : pas dans les entrées / sorties
+    op("7", "2026-09-02", 600, "B", { lien_virement: "L" }),
+    op("8", "2026-12-20", 100, "B"), // à venir : pas encore dans les entrées / sorties
+  ];
+  const p = { debut: "2026-01-01", fin: "2026-12-31" };
+  assert.deepEqual(C.avantLeDepart(ops, cpts, p, "2026-12-15"), { nb: 3, total: 150000 - 2000 + 7000 });
+  assert.deepEqual(C.avantLeDepart(ops, cpts, { debut: "2026-02-01", fin: "2026-12-31" }, "2026-12-15"), { nb: 2, total: 5000 });
+  assert.deepEqual(C.avantLeDepart(ops, cpts, { debut: "2026-10-01", fin: "2026-10-31" }, "2026-12-15"), { nb: 0, total: 0 });
+  // Un compte qui part dans le futur : une opération à venir, même datée d'avant son départ, n'est pas encore dans les totaux
+  const futur = [{ ...compteB, id: "F", date_depart: "2027-01-01" }];
+  assert.deepEqual(C.avantLeDepart([op("f1", "2026-12-20", 900, "F"), op("f2", "2026-12-10", 300, "F")], futur, p, "2026-12-15"), { nb: 1, total: 300 });
+});
+
+test("v1.06 — détail du capital : solde de départ + opérations depuis = le même solde que partout ailleurs", () => {
+  const cpts = [compteA, { ...compteB, date_depart: "2026-12-01" }, { ...compteB, id: "Z", archive: true }];
+  const ops = [
+    op("1", "2026-01-12", 150000, "A"), // avant le départ : à part
+    op("2", "2026-10-01", -3000, "A"), // le jour du départ
+    op("3", "2026-12-15", -1250, "A"), // aujourd'hui
+    op("4", "2026-12-16", -9999, "A"), // demain : à venir
+    op("5", "2026-10-10", -3333, "A", { supprime: true }),
+    op("6", "2026-11-15", 7000, "B"), // avant le départ de B
+    op("7", "2026-12-02", -20000, "A", { lien_virement: "L" }), // un virement change les DEUX soldes
+    op("8", "2026-12-02", 20000, "B", { lien_virement: "L" }),
+    op("9", "2026-12-03", 500, "Z"), // compte archivé
+  ];
+  const d = C.detailCapital(cpts, ops, "2026-12-15");
+  assert.equal(d.lignes.length, 2); // comme l'accueil : sans le compte archivé
+  const [a, b] = d.lignes;
+  assert.deepEqual([a.depart, a.depuis, a.nbDepuis, a.nbAvant, a.nbAVenir, a.solde], [100000, -3000 - 1250 - 20000, 3, 1, 1, 100000 - 24250]);
+  assert.deepEqual([b.depart, b.depuis, b.nbDepuis, b.nbAvant, b.nbAVenir, b.solde], [50000, 20000, 1, 1, 0, 70000]);
+  assert.equal(a.date_depart, "2026-10-01");
+  for (const l of d.lignes) assert.equal(l.solde, C.soldeCompte(l.compte, ops, "2026-12-15"));
+  assert.equal(d.total, C.resumeComptes(cpts, ops, "2026-12-15").total);
+  // Si le compte A partait du 1er janvier avec 50 000 (l'aperçu de l'écran du compte) : l'opération de janvier compte enfin
+  const recule = C.detailCompte({ ...compteA, date_depart: "2026-01-01", solde_depart: 50000 }, ops, "2026-12-15");
+  assert.deepEqual([recule.nbAvant, recule.solde], [0, 50000 + 150000 - 24250]);
+});
+
+test("v1.06 — repères de mois dans les longues listes : par mois civil, du plus récent au plus ancien", () => {
+  const ops = C.trierOperations([
+    op("1", "2026-01-12", 150000),
+    op("2", "2025-12-31", -1000),
+    op("3", "2026-01-03", -2500),
+    op("4", "2026-01-03", -500, "A", { lien_virement: "L" }), // virement : pas dans les totaux
+    op("5", "2026-02-01", -700),
+  ]);
+  const mois = C.grouperParMois(C.grouperParJour(ops));
+  assert.deepEqual(mois.map((g) => `${g.a}-${g.m}`), ["2026-2", "2026-1", "2025-12"]);
+  assert.deepEqual(mois.map((g) => g.total), [-700, 150000 - 2500, -1000]);
+  assert.deepEqual(mois[1].jours.map((j) => j.date), ["2026-01-12", "2026-01-03"]);
+  assert.deepEqual(C.grouperParMois([]), []);
+  const deuxJanvier = C.grouperParMois(C.grouperParJour(C.trierOperations([op("a", "2026-01-05", -100), op("b", "2025-01-20", -200)])));
+  assert.deepEqual(deuxJanvier.map((g) => `${g.a}-${g.m}`), ["2026-1", "2025-1"]); // même mois, années différentes : 2 repères
 });
 
 /* ------------------------- Catégories par défaut ------------------------- */

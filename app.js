@@ -1,11 +1,12 @@
 // app.js — v1.00 — création : l'INTERFACE de l'appli (écrans, navigation, saisie, affichage).
 // Aucun calcul d'argent ici : tout passe par calcul.js (testé avec Node).
 // Aucun accès direct à la base : tout passe par stockage.js.
+// v1.06 — + choix de la période (Mois, Année, Tout, Du … au) dans Opérations et Stats, filtre Entrées / Sorties, détail du solde.
 
 import * as C from "./calcul.js";
 import * as S from "./stockage.js";
 
-const VERSION = "1.04"; // v1.04 — ⚠️ le même n° est dans sw.js (CACHE) et dans le nom du zip : un test le vérifie.
+const VERSION = "1.06"; // v1.06 — ⚠️ le même n° est dans sw.js (CACHE) et dans le nom du zip : un test le vérifie.
 const ADRESSE_APPLI = "https://ma-compta-perso.github.io/"; // v1.01 — l'adresse publique, la même que dans le QR code icones/qr-ma-compta.svg
 // v1.02 — L'éditeur (Rocco) : où arrivent les avis, et son compte PayPal pour les dons. Choix du 11/11/2026 : son
 // adresse perso « pour l'instant ». Pour la changer (adresse dédiée, page Tipeee…) : ici, et nulle part ailleurs.
@@ -40,9 +41,9 @@ const etat = {
   regles: [],
   aujourdhui: C.dateDuJour(),
   vue: "accueil",
-  periodeOps: null, // mois affiché dans Opérations (null = le mois en cours)
-  periodeStats: null,
-  filtres: { texte: "", compte: "", categorie: "" },
+  periodes: { ops: choixPeriodeNeuf(), stats: choixPeriodeNeuf() }, // v1.06 — ce qui est regardé dans 📋 Opérations et 📊 Stats (remplace periodeOps / periodeStats)
+  filtres: filtresNeufs(), // v1.06 — + sens (Entrées / Sorties)
+  capitalOuvert: false, // v1.06 — 🏠 le détail du solde est déplié (le temps de la session)
   ordreCats: { depense: [], revenu: [] }, // ordre de la grille, calculé au lancement (stable pendant la session)
   pile: [], // sous-écrans ouverts par-dessus (saisie, compte, catégories…)
   saisie: null, // l'opération en cours de saisie
@@ -54,6 +55,8 @@ const etat = {
   copieRestauration: false, // une copie de sécurité d'avant restauration existe
   copieMiseAJour: null, // v1.02 — { cree_le, vers } : la copie faite au 1er lancement d'une nouvelle version (🛟)
   copieFusion: null, // v1.04 — { cree_le } : la copie faite juste avant d'ajouter le dernier fichier reçu du duo (🛟)
+  bloquee: false, // v1.05 — les données n'ont pas pu être ouvertes : l'écran de secours reste affiché (les onglets ne l'effacent pas)
+  versionDepassee: false, // v1.05 — une autre fenêtre a ouvert les données avec une version plus récente : se recharger dès que possible
   persistant: null,
   erreurs: [],
   ignorerClicsJusqua: 0, // juste après un enregistrement, un 2e toucher trop rapide est ignoré
@@ -128,6 +131,31 @@ function autresPrenoms(duo) {
 
 function periodeCourante() {
   return C.moisDeBudget(etat.aujourdhui, etat.reglages.jour_debut_mois);
+}
+
+/* ---------- v1.06 — La période regardée : Mois, Année, Tout, Du … au ---------- */
+
+/** v1.06 — Rien de choisi : le mois en cours, comme avant. Chaque façon de regarder garde sa position
+ *  (mois : null = le mois en cours ; annee : null = l'année en cours ; du / au : les deux dates choisies). */
+function choixPeriodeNeuf() {
+  return { mode: "mois", mois: null, annee: null, du: null, au: null };
+}
+
+/** v1.06 — Les filtres de 📋 Opérations, vides (+ sens : "entrees", "sorties" ou "" pour toutes). */
+function filtresNeufs(changement = {}) {
+  return { texte: "", compte: "", categorie: "", sens: "", ...changement };
+}
+
+// v1.06 — Les puces « Toutes · Entrées · Sorties » (sans les virements entre mes comptes, comme les totaux).
+const SENS_FILTRE = [
+  { id: "", nom: "Toutes" },
+  { id: "entrees", nom: "Entrées" },
+  { id: "sorties", nom: "Sorties" },
+];
+
+/** v1.06 — La période regardée dans 📋 Opérations (cible "ops") ou 📊 Stats ("stats"). */
+function periodeAffichee(cible) {
+  return C.periodeChoisie(etat.periodes[cible], { aujourdhui: etat.aujourdhui, jourDebut: etat.reglages.jour_debut_mois, operations: etat.operations });
 }
 
 function calculerOrdreCategories() {
@@ -293,8 +321,8 @@ async function ecrireMaintenant(aSigner) {
 async function changerReglage(changement) {
   await enregistrer(() => ({ parametres: { reglages: C.normaliserReglages({ ...etat.reglages, ...changement }) } }));
   if ("jour_debut_mois" in changement) {
-    etat.periodeOps = null;
-    etat.periodeStats = null;
+    etat.periodes.ops.mois = null; // v1.06 — les mois de budget ont changé : on revient au mois en cours
+    etat.periodes.stats.mois = null; // v1.06
   }
   appliquerAffichage();
   rendre();
@@ -370,6 +398,10 @@ window.addEventListener("popstate", (e) => {
     if (parti.type === "reception" && !etat.meta && !etat.guide) etat.guide = parti.guide || nouveauGuide(); // v1.04 — appareil neuf : « Annuler » ramène au guide
     changement = true;
   }
+  if (etat.versionDepassee && !etat.pile.length) { // v1.05 — l'écran en cours est fermé : on prend maintenant la nouvelle version
+    location.reload(); // v1.05
+    return; // v1.05
+  }
   const vue = s.onglet || "accueil";
   if (vue !== etat.vue || changement) {
     etat.vue = vue;
@@ -394,6 +426,7 @@ function rendre() {
     else b.removeAttribute("aria-current");
   }
   rendreBandeaux();
+  if (etat.bloquee) return; // v1.05 — l'écran de secours (et son bouton « Mettre à jour l'appli ») reste en place
   const vues = { accueil: vueAccueil, operations: vueOperations, stats: vueStats, reglages: vueReglages };
   $("#vue").innerHTML = etat.meta ? vues[etat.vue]() : "";
 }
@@ -478,6 +511,7 @@ function vueAccueil() {
   const m = C.resumePeriode(etat.operations, p, etat.aujourdhui);
   const plusieurs = r.lignes.length > 1;
   const titreSolde = plusieurs ? "Solde total" : r.lignes[0] ? nomCompteComplet(r.lignes[0].compte) : "Solde"; // v1.04 — + prénom si c'est le compte de l'autre
+  const depuis = plusieurs ? "Chaque compte depuis sa date de départ" : r.lignes[0] ? `Depuis le ${C.dateAvecAnnee(r.lignes[0].compte.date_depart)}, départ du compte` : ""; // v1.06 — on voit d'où part le solde
   const avenir = r.totalAVenir ? `<p class="solde-avenir">À venir : ${esc(C.formaterEuros(r.totalAVenir, { signe: true }))}</p>` : "";
   const comptes = plusieurs
     ? `<div class="bloc liste-comptes">${r.lignes
@@ -499,9 +533,14 @@ function vueAccueil() {
   <div class="colonnes">
     <div>
       <section class="solde-principal" aria-label="Solde">
-        <p class="solde-nom">${esc(titreSolde)}</p>
-        <p class="solde-chiffre${r.total < 0 ? " negatif" : ""}">${esc(C.formaterEuros(r.total))}</p>
+        <button type="button" class="solde-bouton" data-action="detail-capital" aria-expanded="${etat.capitalOuvert}"${etat.capitalOuvert ? ' aria-controls="detail-capital"' : ""}>
+          <span class="solde-nom">${esc(titreSolde)}</span>
+          <span class="solde-chiffre${r.total < 0 ? " negatif" : ""}">${esc(C.formaterEuros(r.total))}</span>
+          ${depuis ? `<span class="solde-depuis">${esc(depuis)}</span>` : ""}
+          <span class="solde-lien">${etat.capitalOuvert ? "Masquer le détail ▴" : "Détail du solde ▾"}</span>
+        </button>
         ${avenir}
+        ${etat.capitalOuvert ? detailCapitalHTML() : ""}
         ${comptes}
       </section>
       <section class="section">
@@ -515,25 +554,76 @@ function vueAccueil() {
       </section>
     </div>
     <section class="section">
-      <div class="titre-ligne"><h2>Dernières opérations</h2>${dernieres.length ? `<button type="button" class="btn btn-discret" data-action="voir-mois">Tout voir</button>` : ""}</div>
+      <div class="titre-ligne"><h2>Dernières opérations</h2>${dernieres.length ? `<button type="button" class="btn btn-discret" data-action="voir-tout">Tout voir</button>` : ""}</div>
       ${listeDernieres}
     </section>
-  </div>`;
+  </div>`; // v1.06 — « Tout voir » ouvre vraiment tout (période « Tout »)
+}
+
+/** v1.06 — 🏠 Le détail du solde, compte par compte : solde de départ + opérations depuis = solde d'aujourd'hui.
+ *  Pourquoi : rendre visible la règle de la date de départ (une opération datée d'avant n'entre pas dans le solde,
+ *  elle y est déjà), et donner un accès direct pour la changer. */
+function detailCapitalHTML() {
+  const d = C.detailCapital(etat.comptes, etat.operations, etat.aujourdhui);
+  if (!d.lignes.length) return "";
+  const plusieurs = d.lignes.length > 1;
+  const bloc = (l) => {
+    const notes = [];
+    if (l.nbAvant) notes.push(`${pluriel(l.nbAvant, "opération datée", "opérations datées")} d'avant le départ : déjà ${l.nbAvant > 1 ? "comprises" : "comprise"} dans le solde de départ, ${l.nbAvant > 1 ? "elles ne comptent" : "elle ne compte"} pas une 2e fois.`);
+    if (l.nbAVenir) notes.push(`${pluriel(l.nbAVenir, "opération", "opérations")} à venir : pas encore dans le solde.`);
+    return `<div class="bloc addition detail-compte">
+      ${plusieurs ? `<p class="detail-compte-nom">${esc(l.compte.icone || "🏦")} ${esc(nomCompteComplet(l.compte))}</p>` : ""}
+      <div class="addition-ligne"><span>Solde de départ (${esc(C.dateAvecAnnee(l.date_depart))})</span>${montantHTML(l.depart, { signe: false })}</div>
+      <div class="addition-ligne"><span>${pluriel(l.nbDepuis, "opération", "opérations")} depuis</span>${montantHTML(l.depuis)}</div>
+      <div class="addition-ligne addition-total"><span>Solde aujourd'hui</span>${montantHTML(l.solde, { signe: false })}</div>
+      ${notes.map((n) => `<p class="addition-note">${esc(n)}</p>`).join("")}
+      <button type="button" class="btn btn-discret detail-modifier" data-action="modifier-compte" data-id="${esc(l.compte.id)}">Changer la date ou le solde de départ</button>
+    </div>`;
+  };
+  return `<div class="detail-capital" id="detail-capital">${d.lignes.map(bloc).join("")}</div>`;
 }
 
 /* ---------- 📋 Opérations ---------- */
 
+/** ◀ ▶ pour changer de mois ; toucher le titre ramène au mois en cours. v1.06 — en mode Année : d'année en année. */
 function navMoisHTML(p, cible) {
+  const annee = p.mode === "annee"; // v1.06
   return `<div class="nav-mois">
-    <button type="button" class="btn-icone" data-action="mois-prec" data-cible="${cible}" aria-label="Mois précédent">◀</button>
-    <h1><button type="button" class="btn btn-discret" data-action="mois-actuel" data-cible="${cible}" title="Revenir au mois en cours">${esc(C.titrePeriode(p, etat.reglages.jour_debut_mois))}</button></h1>
-    <button type="button" class="btn-icone" data-action="mois-suiv" data-cible="${cible}" aria-label="Mois suivant">▶</button>
-  </div>`;
+    <button type="button" class="btn-icone" data-action="mois-prec" data-cible="${cible}" aria-label="${annee ? "Année précédente" : "Mois précédent"}">◀</button>
+    <h1><button type="button" class="btn btn-discret" data-action="mois-actuel" data-cible="${cible}" title="${annee ? "Revenir à l'année en cours" : "Revenir au mois en cours"}">${esc(C.titrePeriodeChoisie(p, etat.reglages.jour_debut_mois))}</button></h1>
+    <button type="button" class="btn-icone" data-action="mois-suiv" data-cible="${cible}" aria-label="${annee ? "Année suivante" : "Mois suivant"}">▶</button>
+  </div>`; // v1.06 — mois OU année
+}
+
+/** v1.06 — En haut de 📋 Opérations et 📊 Stats : Mois · Année · Tout · Du … au, puis de quoi se déplacer dans la période.
+ *  Pourquoi : un mois à la fois ne suffisait pas pour revoir une année, ni tout ce qui a été noté depuis le début. */
+function enTetePeriodeHTML(p, cible) {
+  const modes = C.MODES_PERIODE.map((x) => `<button type="button" data-action="mode-periode" data-cible="${cible}" data-mode="${x.id}" aria-pressed="${p.mode === x.id}">${esc(x.nom)}</button>`).join("");
+  let suite;
+  if (p.mode === "mois" || p.mode === "annee") suite = navMoisHTML(p, cible);
+  else if (p.mode === "tout") suite = `<div class="nav-periode"><h1>${esc(C.titrePeriodeChoisie(p))}</h1><p class="petit doux">${p.vide ? "Rien de noté pour l'instant" : esc(C.texteDuAu(p.debut, p.fin))}</p></div>`;
+  else
+    suite = `<div class="nav-periode"><h1 class="invisible" id="titre-plage-${cible}">${esc(C.titrePeriodeChoisie(p))}</h1>
+      <div class="plage-dates">
+        <label class="champ"><span>Du</span><input type="date" data-champ="plage-du" data-cible="${cible}" value="${esc(p.debut)}" min="1900-01-01" max="2999-12-31" /></label>
+        <label class="champ"><span>Au</span><input type="date" data-champ="plage-au" data-cible="${cible}" value="${esc(p.fin)}" min="1900-01-01" max="2999-12-31" /></label>
+      </div></div>`;
+  return `<div class="segments segments-periode" role="group" aria-label="Période regardée">${modes}</div>${suite}`;
+}
+
+/** v1.06 — Les opérations de la période regardée, recherche et filtres compris (un virement : ses 2 moitiés). */
+function opsFiltrees(p) {
+  return C.filtrerOperations(C.operationsDeLaPeriode(etat.operations, p), etat.filtres, catParId, cptParId);
+}
+
+/** v1.06 — Une recherche ou un filtre est en cours (+ Entrées / Sorties). */
+function filtreActif() {
+  const f = etat.filtres;
+  return Boolean(f.texte || f.compte || f.categorie || f.sens);
 }
 
 function vueOperations() {
-  const p = etat.periodeOps ?? periodeCourante();
-  const m = C.resumePeriode(etat.operations, p, etat.aujourdhui);
+  const p = periodeAffichee("ops"); // v1.06 — Mois, Année, Tout ou Du … au
   const comptes = C.comptesActifs(etat.comptes);
   const f = etat.filtres;
   const choixCompte =
@@ -547,45 +637,67 @@ function vueOperations() {
     .sort((a, b) => a.nom.localeCompare(b.nom, "fr"))
     .map((c) => `<option value="${esc(c.id)}"${f.categorie === c.id ? " selected" : ""}>${esc(c.icone)} ${esc(c.nom)}</option>`)
     .join("");
-  const avenir = m.aVenirEntrees || m.aVenirSorties ? `<p class="addition-note">À venir : ${esc([m.aVenirEntrees ? C.formaterEuros(m.aVenirEntrees, { signe: true }) : "", m.aVenirSorties ? C.formaterEuros(-m.aVenirSorties) : ""].filter(Boolean).join(" et "))}</p>` : "";
-  return `${navMoisHTML(p, "ops")}
-  <div class="bloc resume-mois">
-    <div><span class="petit doux">Entrées</span>${montantHTML(m.entrees)}</div>
-    <div><span class="petit doux">Sorties</span>${montantHTML(-m.sorties)}</div>
-    <div><span class="petit doux">Solde</span>${montantHTML(m.solde)}</div>
-  </div>
-  ${avenir}
+  const sens = SENS_FILTRE.map((x) => `<button type="button" class="puce" data-action="filtre-sens" data-valeur="${x.id}" aria-pressed="${f.sens === x.id}">${esc(x.nom)}</button>`).join(""); // v1.06
+  return `${enTetePeriodeHTML(p, "ops")}
+  <div id="resume-ops">${resumeOpsHTML(p)}</div>
   <div class="filtres">
-    <input type="search" data-champ="filtre-texte" value="${esc(f.texte)}" placeholder="Rechercher (libellé, montant…)" aria-label="Rechercher par libellé, montant, catégorie, note" enterkeyhint="search" />
+    <input type="search" data-champ="filtre-texte" value="${esc(f.texte)}" placeholder="${p.mode === "mois" ? "Rechercher (libellé, montant…)" : "Rechercher dans la période…"}" aria-label="Rechercher par libellé, montant, catégorie, note" enterkeyhint="search" />
+    <div class="puces filtre-sens" role="group" aria-label="Entrées ou sorties">${sens}</div>
     <div class="filtres-selects">${choixCompte}<select data-champ="filtre-categorie" aria-label="Filtrer par catégorie"><option value="">Toutes catégories</option>${cats}</select></div>
   </div>
-  <div id="liste-ops">${listeOperationsHTML(p)}</div>`;
+  <div id="liste-ops">${listeOperationsHTML(p)}</div>`; // v1.06 — + puces Entrées / Sorties ; les totaux (#resume-ops) suivent la recherche
+}
+
+/** v1.06 — Les totaux de la période regardée. Ils suivent la recherche et les filtres (« combien chez Carrefour en 2026 ? »).
+ *  Mêmes définitions qu'ailleurs : virements entre mes comptes exclus, opérations à venir à part. */
+function resumeOpsHTML(p) {
+  const ops = opsFiltrees(p);
+  const m = C.resumePeriode(ops, p, etat.aujourdhui);
+  const sens = etat.filtres.sens;
+  const cases = [];
+  if (sens !== "sorties") cases.push(`<div><span class="petit doux">Entrées</span>${montantHTML(m.entrees)}</div>`);
+  if (sens !== "entrees") cases.push(`<div><span class="petit doux">Sorties</span>${montantHTML(-m.sorties)}</div>`);
+  if (!sens) cases.push(`<div><span class="petit doux">${p.mode === "mois" ? "Solde" : "Différence"}</span>${montantHTML(m.solde)}</div>`); // « Différence » : sur plusieurs mois, ce n'est pas le solde du compte
+  const aVenir = [sens !== "sorties" && m.aVenirEntrees ? C.formaterEuros(m.aVenirEntrees, { signe: true }) : "", sens !== "entrees" && m.aVenirSorties ? C.formaterEuros(-m.aVenirSorties) : ""].filter(Boolean);
+  const notes = [];
+  if (aVenir.length) notes.push(`À venir : ${aVenir.join(" et ")}`);
+  const av = C.avantLeDepart(ops, etat.comptes, p, etat.aujourdhui);
+  if (av.nb) notes.push(`Dont ${pluriel(av.nb, "opération datée", "opérations datées")} d'avant le départ de ${av.nb > 1 ? "leur" : "son"} compte (${C.formaterEuros(av.total, { signe: true })}) : ${av.nb > 1 ? "comptées" : "comptée"} ici, mais pas dans le solde du compte (déjà dans son solde de départ).`);
+  if (filtreActif()) notes.push("Totaux des opérations affichées : recherche et filtres compris.");
+  return `<div class="bloc resume-mois">${cases.join("")}</div>${notes.map((n) => `<p class="addition-note">${esc(n)}</p>`).join("")}`;
 }
 
 function listeOperationsHTML(p) {
-  let ops = C.operationsDeLaPeriode(etat.operations, p);
-  ops = C.filtrerOperations(ops, etat.filtres, catParId, cptParId);
-  ops = pourAffichage(ops, { compte: etat.filtres.compte });
-  const filtre = etat.filtres.texte || etat.filtres.compte || etat.filtres.categorie;
+  const ops = pourAffichage(opsFiltrees(p), { compte: etat.filtres.compte }); // v1.06
   if (!ops.length) {
-    return filtre
+    return filtreActif() // v1.06 — + le filtre Entrées / Sorties
       ? `<div class="bloc vide"><strong>Aucune opération ne correspond.</strong><button type="button" class="btn btn-discret" data-action="effacer-filtres">Effacer la recherche</button></div>`
-      : `<div class="bloc vide"><strong>Aucune opération ce mois-ci.</strong>Touchez + pour en noter une.</div>`;
+      : `<div class="bloc vide"><strong>${p.mode === "mois" ? "Aucune opération ce mois-ci." : "Aucune opération sur cette période."}</strong>Touchez + pour en noter une.</div>`; // v1.06
   }
   const plusieurs = C.comptesActifs(etat.comptes).length > 1;
-  return C.grouperParJour(ops)
-    .map(
-      (g) => `<section class="jour">
-      <div class="jour-entete"><h2 class="petit">${esc(C.nomDuJour(g.date, etat.aujourdhui))}</h2>${g.total ? montantHTML(g.total) : ""}</div>
+  const jourHTML = (g, titre) => `<section class="jour">
+      <div class="jour-entete"><${titre} class="petit">${esc(C.nomDuJour(g.date, etat.aujourdhui))}</${titre}>${g.total ? montantHTML(g.total) : ""}</div>
       <div class="bloc liste-ops">${g.operations.map((o) => ligneOperationHTML(o, { plusieursComptes: plusieurs })).join("")}</div>
+    </section>`;
+  const jours = C.grouperParJour(ops);
+  if (p.mode === "mois") return jours.map((g) => jourHTML(g, "h2")).join("");
+  return C.grouperParMois(jours) // v1.06 — longues périodes : un repère par mois (h2), les jours dessous (h3)
+    .map(
+      (mo) => `<section class="mois-groupe">
+      <div class="mois-entete"><h2>${esc(C.nomDuMois(mo.a, mo.m))}</h2>${mo.total ? montantHTML(mo.total) : ""}</div>
+      ${mo.jours.map((g) => jourHTML(g, "h3")).join("")}
     </section>`
     )
     .join("");
 }
 
+/** Redessine les totaux et la liste sans toucher aux champs : la recherche garde le clavier. v1.06 — + les totaux. */
 function rendreListeOps() {
+  const p = periodeAffichee("ops"); // v1.06
+  const resume = $("#resume-ops"); // v1.06 — les totaux suivent la recherche et les filtres
+  if (resume) resume.innerHTML = resumeOpsHTML(p); // v1.06
   const zone = $("#liste-ops");
-  if (zone) zone.innerHTML = listeOperationsHTML(etat.periodeOps ?? periodeCourante());
+  if (zone) zone.innerHTML = listeOperationsHTML(p);
 }
 
 /* ---------- 📊 Stats (simples ; les graphiques complets viendront ensuite) ---------- */
@@ -603,18 +715,22 @@ function statLigneHTML(x, total, genre) {
 }
 
 function vueStats() {
-  const p = etat.periodeStats ?? periodeCourante();
+  const p = periodeAffichee("stats"); // v1.06 — Mois, Année, Tout ou Du … au
+  return `${enTetePeriodeHTML(p, "stats")}<div id="contenu-stats">${contenuStatsHTML(p)}</div>`; // v1.06
+}
+
+/** v1.06 — Les totaux par catégorie de la période (zone redessinée seule quand on change les dates de « Du … au »). */
+function contenuStatsHTML(p) {
   const t = C.totauxParCategorie(etat.operations, p, etat.aujourdhui);
   if (!t.sorties.length && !t.entrees.length) {
-    return `${navMoisHTML(p, "stats")}<div class="bloc vide"><strong>Rien à montrer pour ce mois.</strong>Les totaux par catégorie apparaissent dès la première opération.</div>`;
+    return `<div class="bloc vide"><strong>${p.mode === "mois" ? "Rien à montrer pour ce mois." : "Rien à montrer pour cette période."}</strong>Les totaux par catégorie apparaissent dès la première opération.</div>`; // v1.06
   }
   const bloc = (titre, liste, total, genre) =>
     liste.length
       ? `<section class="section"><div class="titre-ligne"><h2>${titre}</h2><span class="montant">${esc(C.formaterEuros(total))}</span></div>
       <div class="bloc">${liste.map((x) => statLigneHTML(x, total, genre)).join("")}</div></section>`
       : "";
-  return `${navMoisHTML(p, "stats")}
-  <div class="colonnes">${bloc("Sorties par catégorie", t.sorties, t.totalSorties, "sortie") || "<div></div>"}${bloc("Entrées par catégorie", t.entrees, t.totalEntrees, "entree")}</div>
+  return `<div class="colonnes">${bloc("Sorties par catégorie", t.sorties, t.totalSorties, "sortie") || "<div></div>"}${bloc("Entrées par catégorie", t.entrees, t.totalEntrees, "entree")}</div>
   <p class="addition-note">Sans les virements entre vos comptes ni les opérations à venir.</p>`;
 }
 
@@ -1162,10 +1278,11 @@ function ecranCompteHTML(haut) {
       <label class="champ"><span>Nom</span><input type="text" id="compte-nom" value="${esc(c?.nom ?? "")}" maxlength="40" placeholder="ex. Livret A" /></label>
       <label class="champ"><span>Type</span><select id="compte-type">${types}</select></label>
       <div class="champ"><span>Solde de départ</span>
-        <div class="champ-montant"><input type="text" inputmode="decimal" id="compte-solde" value="${c ? C.centimesVersTexte(c.solde_depart) : ""}" placeholder="0,00" aria-label="Solde de départ en euros" autocomplete="off" /><button type="button" class="btn" data-action="signe" data-cible="compte-solde" aria-label="Mettre en négatif ou en positif">±</button></div>
+        <div class="champ-montant"><input type="text" inputmode="decimal" id="compte-solde" data-champ="compte-solde" value="${c ? C.centimesVersTexte(c.solde_depart) : ""}" placeholder="0,00" aria-label="Solde de départ en euros" autocomplete="off" /><button type="button" class="btn" data-action="signe" data-cible="compte-solde" aria-label="Mettre en négatif ou en positif">±</button></div>
         <span class="champ-aide">L'argent sur le compte au début de la date de départ. À découvert ? Touchez ± pour le mettre en négatif.</span>
       </div>
-      <label class="champ"><span>Date de départ</span><input type="date" id="compte-date" value="${esc(c?.date_depart ?? etat.aujourdhui)}" /><span class="champ-aide">Les opérations datées d'avant ne changent pas le solde : elles sont déjà comprises dedans.</span></label>
+      <label class="champ"><span>Date de départ</span><input type="date" id="compte-date" data-champ="compte-date" value="${esc(c?.date_depart ?? etat.aujourdhui)}" /><span class="champ-aide">Les opérations datées d'avant ne changent pas le solde : elles sont déjà comprises dedans.</span></label>
+      ${c && nbOps > 0 ? `<p class="champ apercu-compte" id="compte-apercu" aria-live="polite">${apercuCompteHTML(c, c.solde_depart, c.date_depart)}</p>` : ""}
       <div class="champ"><span>Icône</span><div class="choix-icones">${ICONES_COMPTE.map((i) => `<button type="button" class="puce" data-action="icone-compte" data-icone="${i}" aria-pressed="${haut.icone === i}">${i}</button>`).join("")}</div></div>
       ${seulActif ? `<p class="champ champ-aide">C'est votre seul compte actif : il reste là, pour pouvoir noter vos opérations.</p>` : ""}
       ${c && !seulActif ? `<label class="option"><input type="checkbox" id="compte-archive"${c.archive ? " checked" : ""} /><span>Archiver ce compte (il disparaît des listes ; ses opérations restent)</span></label>` : ""}
@@ -1175,6 +1292,27 @@ function ecranCompteHTML(haut) {
     </div>
     <div class="ecran-pied"><button type="button" class="btn" data-action="fermer">Annuler</button><button type="button" class="btn btn-principal" data-action="enregistrer-compte">Enregistrer</button></div>
   </div>`;
+}
+
+/** v1.06 — Sous la date de départ d'un compte qui a des opérations : le solde d'aujourd'hui qu'on aurait avec ces réglages,
+ *  AVANT d'enregistrer. Pourquoi : changer la date ou le solde de départ change le solde ; on le voit (et on le compare
+ *  à celui de la banque) avant de valider. Même calcul que partout (calcul.js → detailCompte). */
+function apercuCompteHTML(c, solde, date) {
+  if (solde === null || !C.dateValide(date)) return "Solde ou date de départ illisible : pas d'aperçu.";
+  const d = C.detailCompte({ ...c, solde_depart: solde, date_depart: date }, etat.operations, etat.aujourdhui);
+  const actuel = C.soldeCompte(c, etat.operations, etat.aujourdhui);
+  const change = d.solde !== actuel;
+  const avant = d.nbAvant ? `, ${pluriel(d.nbAvant, "datée", "datées")} d'avant le départ (déjà dans le solde de départ)` : "";
+  return `${change ? "Avec ces réglages, solde aujourd'hui" : "Solde aujourd'hui"} : <strong>${esc(C.formaterEuros(d.solde))}</strong>${change ? ` (au lieu de ${esc(C.formaterEuros(actuel))})` : ""}. ${esc(pluriel(d.nbDepuis, "opération comptée", "opérations comptées") + avant)}.`;
+}
+
+/** v1.06 — L'aperçu suit la frappe (solde de départ, ±, date de départ). */
+function majApercuCompte() {
+  const zone = $("#compte-apercu");
+  const haut = etat.pile[etat.pile.length - 1];
+  const c = haut?.type === "compte" && haut.id ? cptParId.get(haut.id) : null;
+  if (!zone || !c) return;
+  zone.innerHTML = apercuCompteHTML(c, C.texteVersCentimes($("#compte-solde").value.trim() || "0"), $("#compte-date").value);
 }
 
 function erreurChamp(id, message) {
@@ -2037,7 +2175,7 @@ async function effacerExemples() {
     await chargerDonnees();
   });
   prevenirAutresFenetres();
-  Object.assign(etat, { periodeOps: null, periodeStats: null, filtres: { texte: "", compte: "", categorie: "" }, vue: "accueil" });
+  Object.assign(etat, { periodes: { ops: choixPeriodeNeuf(), stats: choixPeriodeNeuf() }, filtres: filtresNeufs(), capitalOuvert: false, vue: "accueil" }); // v1.06
   etat.guide = nouveauGuide();
   rendreTout();
 }
@@ -2179,7 +2317,7 @@ async function appliquerSauvegarde(s, metaEnPlus, copie = null) {
 async function apresRestauration(message) {
   try {
     await enFile(() => chargerDonnees());
-    Object.assign(etat, { guide: null, pile: [], saisie: null, vue: "accueil", periodeOps: null, periodeStats: null, filtres: { texte: "", compte: "", categorie: "" } });
+    Object.assign(etat, { guide: null, pile: [], saisie: null, vue: "accueil", periodes: { ops: choixPeriodeNeuf(), stats: choixPeriodeNeuf() }, filtres: filtresNeufs(), capitalOuvert: false }); // v1.06
     history.replaceState({ onglet: "accueil", profondeur: 0 }, "");
     rendreTout();
   } catch (e) {
@@ -2380,25 +2518,33 @@ const ACTIONS = {
     if (o) return ouvrirSaisie({ edition: o });
   },
   "voir-mois": () => {
-    etat.periodeOps = null;
-    etat.filtres = { texte: "", compte: "", categorie: "" };
+    Object.assign(etat.periodes.ops, { mode: "mois", mois: null }); // v1.06 — « Voir le détail » du mois en cours
+    etat.filtres = filtresNeufs(); // v1.06
     allerA("operations");
   },
+  "voir-tout": () => { // v1.06 — « Tout voir » (dernières opérations) : vraiment tout, depuis le début
+    etat.periodes.ops.mode = "tout"; // v1.06
+    etat.filtres = filtresNeufs(); // v1.06
+    allerA("operations"); // v1.06
+  }, // v1.06
   "filtrer-compte": (el) => {
-    etat.periodeOps = null;
-    etat.filtres = { texte: "", compte: el.dataset.id, categorie: "" };
+    Object.assign(etat.periodes.ops, { mode: "mois", mois: null }); // v1.06
+    etat.filtres = filtresNeufs({ compte: el.dataset.id }); // v1.06
     allerA("operations");
   },
   "effacer-filtres": () => {
-    etat.filtres = { texte: "", compte: "", categorie: "" };
+    etat.filtres = filtresNeufs(); // v1.06 — + Entrées / Sorties
     rendre();
   },
   "mois-prec": (el) => changerMois(el.dataset.cible, -1),
   "mois-suiv": (el) => changerMois(el.dataset.cible, 1),
   "mois-actuel": (el) => {
-    etat[el.dataset.cible === "stats" ? "periodeStats" : "periodeOps"] = null;
+    Object.assign(etat.periodes[el.dataset.cible === "stats" ? "stats" : "ops"], { mois: null, annee: null }); // v1.06 — le mois (ou l'année) en cours
     rendre();
   },
+  "mode-periode": (el) => changerModePeriode(el.dataset.cible === "stats" ? "stats" : "ops", el.dataset.mode), // v1.06 — Mois · Année · Tout · Du … au
+  "filtre-sens": (el) => filtrerSens(el.dataset.valeur || ""), // v1.06 — Toutes · Entrées · Sorties
+  "detail-capital": () => basculerDetailCapital(), // v1.06 — 🏠 toucher le solde
   "mettre-a-jour": () => mettreAJour(),
   "plus-tard": () => reporterMiseAJour(), // v1.01
   "ouvrir-partage": () => ouvrir({ type: "partage" }), // v1.01
@@ -2421,6 +2567,7 @@ const ACTIONS = {
   "confirmer-reception": () => appliquerReception(), // v1.04
   "annuler-fusion": () => annulerFusion(), // v1.04
   "quitter-duo": () => quitterDuo(), // v1.04
+  "recharger-appli": () => rechargerAppli(), // v1.05 — écran « Impossible d'ouvrir vos données »
   "effacer-exemples": () => effacerExemples(),
   "sauvegarde-rapide": () => sauvegardeRapide(),
   "sauvegarder-fichier": () => sauvegarderFichier(),
@@ -2444,6 +2591,7 @@ const ACTIONS = {
     const champ = $(`#${el.dataset.cible}`);
     const v = champ.value.trim();
     champ.value = v.startsWith("-") ? v.slice(1) : `-${v}`;
+    champ.dispatchEvent(new Event("input", { bubbles: true })); // v1.06 — comme une frappe : l'aperçu du solde suit
   },
   "gerer-categories": () => ouvrir({ type: "categories" }),
   "modifier-categorie": (el) => ouvrir({ type: "categorie", id: el.dataset.id }),
@@ -2468,9 +2616,58 @@ const ACTIONS = {
 };
 
 function changerMois(cible, n) {
-  const cle = cible === "stats" ? "periodeStats" : "periodeOps";
-  etat[cle] = C.moisVoisin(etat[cle] ?? periodeCourante(), n, etat.reglages.jour_debut_mois);
+  const choix = etat.periodes[cible === "stats" ? "stats" : "ops"]; // v1.06
+  if (choix.mode === "annee") choix.annee = periodeAffichee(cible === "stats" ? "stats" : "ops").a + n; // v1.06 — en mode Année, ◀ ▶ changent d'année
+  else choix.mois = C.moisVoisin(choix.mois ?? periodeCourante(), n, etat.reglages.jour_debut_mois); // v1.06
   rendre();
+}
+
+/** v1.06 — Passer de Mois à Année, Tout ou Du … au (et retour). Chaque façon de regarder garde sa position ;
+ *  l'année prend celle du mois qu'on regardait, et « Du … au » part, la 1re fois, de la période qu'on regardait. */
+function changerModePeriode(cible, mode) {
+  const choix = etat.periodes[cible];
+  if (choix.mode === mode || !C.MODES_PERIODE.some((x) => x.id === mode)) return;
+  const avant = periodeAffichee(cible);
+  if (mode === "annee" && avant.mode === "mois") choix.annee = avant.nom_a === C.lireDate(etat.aujourdhui).a ? null : avant.nom_a; // null : suit l'année en cours
+  if (mode === "plage" && !choix.du) Object.assign(choix, { du: avant.debut, au: avant.fin });
+  choix.mode = mode;
+  rendre();
+}
+
+/** v1.06 — Une des deux dates de « Du … au » a changé. Une date incomplète ou hors limites est ignorée (on attend la suite) ;
+ *  si les dates se croisent, l'autre suit celle qu'on vient de changer. On ne redessine QUE les totaux et la liste :
+ *  le champ garde la main (au clavier du PC, l'année se tape chiffre par chiffre). */
+function changerPlage(cible, borne, valeur) {
+  if (!C.dateValide(valeur)) return;
+  const p = periodeAffichee(cible);
+  let du = borne === "du" ? valeur : p.debut;
+  let au = borne === "au" ? valeur : p.fin;
+  if (du > au) {
+    if (borne === "du") au = du;
+    else du = au;
+    const autre = $(`[data-champ="${borne === "du" ? "plage-au" : "plage-du"}"][data-cible="${cible}"]`);
+    if (autre) autre.value = borne === "du" ? au : du;
+  }
+  Object.assign(etat.periodes[cible], { du, au });
+  const titre = $(`#titre-plage-${cible}`);
+  if (titre) titre.textContent = C.titrePeriodeChoisie(periodeAffichee(cible));
+  if (cible === "ops") return rendreListeOps();
+  const zone = $("#contenu-stats");
+  if (zone) zone.innerHTML = contenuStatsHTML(periodeAffichee("stats"));
+}
+
+/** v1.06 — Les puces Toutes · Entrées · Sorties : seuls les totaux et la liste sont redessinés. */
+function filtrerSens(valeur) {
+  etat.filtres.sens = SENS_FILTRE.some((x) => x.id === valeur) ? valeur : "";
+  for (const b of document.querySelectorAll('[data-action="filtre-sens"]')) b.setAttribute("aria-pressed", String(b.dataset.valeur === etat.filtres.sens));
+  rendreListeOps();
+}
+
+/** v1.06 — 🏠 Toucher le solde déplie (ou replie) son détail ; le focus reste sur le bouton (clavier, lecteur d'écran). */
+function basculerDetailCapital() {
+  etat.capitalOuvert = !etat.capitalOuvert;
+  rendre();
+  $('[data-action="detail-capital"]')?.focus({ preventScroll: true });
 }
 
 // Champs de saisie : réagissent pendant la frappe (input) ou une fois le choix fait (change).
@@ -2486,6 +2683,10 @@ const SUR_INPUT = {
     etat.filtres.texte = el.value;
     rendreListeOps();
   },
+  "plage-du": (el) => changerPlage(el.dataset.cible === "stats" ? "stats" : "ops", "du", el.value), // v1.06 — « Du … au »
+  "plage-au": (el) => changerPlage(el.dataset.cible === "stats" ? "stats" : "ops", "au", el.value), // v1.06
+  "compte-solde": () => majApercuCompte(), // v1.06 — l'aperçu du solde suit la frappe
+  "compte-date": () => majApercuCompte(), // v1.06
   "partage-prenom": (el) => {
     const zone = $("#message-partage"); // v1.01 — l'aperçu du message suit la frappe
     if (zone) zone.textContent = C.messagePartage(el.value, ADRESSE_APPLI); // v1.01
@@ -2524,6 +2725,9 @@ const SUR_CHANGE = {
     etat.filtres.categorie = el.value;
     rendreListeOps();
   },
+  "plage-du": (el) => changerPlage(el.dataset.cible === "stats" ? "stats" : "ops", "du", el.value), // v1.06 — le sélecteur de date du téléphone envoie « change »
+  "plage-au": (el) => changerPlage(el.dataset.cible === "stats" ? "stats" : "ops", "au", el.value), // v1.06
+  "compte-date": () => majApercuCompte(), // v1.06
   "reglage-mode-saisie": (el) => changerReglage({ mode_saisie: el.value }),
   "reglage-jour": (el) => changerReglage({ jour_debut_mois: el.value === "1" ? 1 : Number($('[data-champ="reglage-jour-paie"]').value) }),
   "reglage-jour-paie": (el) => changerReglage({ jour_debut_mois: Number(el.value) }),
@@ -2635,10 +2839,10 @@ function installerEcouteurs() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
     verifierDate();
-    if (etat.meta && !etat.pile.length && !etat.guide) rechargerDepuisBase().catch(signalerErreur);
+    if (etat.meta && !etat.pile.length && !etat.guide) rechargerDepuisBase().catch(erreurRechargement); // v1.05
   });
   canal?.addEventListener("message", (e) => {
-    if (e.data?.type === "donnees-changees") rechargerDepuisBase().catch(signalerErreur);
+    if (e.data?.type === "donnees-changees") rechargerDepuisBase().catch(erreurRechargement); // v1.05 — une fenêtre restée en arrière se met à jour
   });
   setInterval(verifierDate, 60_000);
   matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", appliquerAffichage);
@@ -2662,9 +2866,10 @@ function verifierDate() {
   if (d === etat.aujourdhui) return;
   const avant = etat.aujourdhui;
   etat.aujourdhui = d;
-  for (const cle of ["periodeOps", "periodeStats"]) {
-    const p = etat[cle];
-    if (p && p.debut <= avant && avant <= p.fin) etat[cle] = null; // on suivait le mois en cours : on le suit encore
+  for (const choix of [etat.periodes.ops, etat.periodes.stats]) { // v1.06
+    const p = choix.mois; // v1.06
+    if (p && p.debut <= avant && avant <= p.fin) choix.mois = null; // on suivait le mois en cours : on le suit encore
+    if (choix.annee === C.lireDate(avant).a) choix.annee = null; // v1.06 — pareil pour l'année en cours
   }
   rafraichirVue();
 }
@@ -2724,6 +2929,84 @@ function mettreAJour() {
    DÉMARRAGE
    ===================================================================== */
 
+/** v1.05 — Les données n'ont pas pu être ouvertes au lancement. Avant : un message sans issue (une appli installée n'a
+ *  pas de bouton « Recharger »). Maintenant : un bouton « 🔄 Mettre à jour l'appli », et l'assurance que rien n'est effacé. */
+function afficherDonneesInaccessibles(e) {
+  etat.bloquee = true;
+  const plusRecentes = e?.code === "donnees-plus-recentes";
+  const explication = plusRecentes
+    ? "L'appli cherche sa dernière version. Si rien ne se passe, touchez le bouton ci-dessous."
+    : "Vérifiez que le navigateur n'est pas en navigation privée, puis touchez le bouton ci-dessous.";
+  $("#onglets").inert = true; // les onglets ne mèneraient à rien : seul le bouton compte
+  $("#vue").innerHTML = `<div class="bloc vide"><strong>Impossible d'ouvrir vos données.</strong>${esc(e?.message ?? e)}<br />${esc(explication)}</div>
+    <div class="champ"><button type="button" class="btn btn-principal btn-large" data-action="recharger-appli">🔄 Mettre à jour l'appli</button></div>
+    <p class="champ champ-aide">Vos données sont toujours sur cet appareil : rien n'est effacé. Ne désinstallez pas l'appli et n'effacez pas les données du navigateur : là, elles seraient perdues.</p>
+    <p class="champ petit doux">Ma Compta Perso, version ${VERSION}</p>`; // la version qui tourne : utile pour demander de l'aide
+}
+
+/** v1.05 — Attend qu'une version en cours de téléchargement soit prête à s'installer (15 s au plus). */
+function finInstallation(worker) {
+  if (!worker) return Promise.resolve(null);
+  return new Promise((ok) => {
+    const delai = setTimeout(() => ok(null), 15000);
+    const suivre = () => {
+      if (worker.state === "installed" || worker.state === "redundant") {
+        clearTimeout(delai);
+        ok(worker.state === "installed" ? worker : null);
+      }
+    };
+    worker.addEventListener("statechange", suivre);
+    suivre();
+  });
+}
+
+/** v1.05 — 🔄 « Mettre à jour l'appli » (écran de secours), et la même chose toute seule au lancement (auto) :
+ *  1. une version plus récente attend, ou arrive → on l'installe ; la page se recharge d'elle-même ;
+ *  2. sinon (bouton seulement, avec Internet) → réparation : on jette les FICHIERS de l'appli gardés pour le hors ligne
+ *     (JAMAIS les données, qui sont ailleurs), on les redemande à Internet, et on recharge la page. */
+async function rechargerAppli({ auto = false } = {}) {
+  const reg = "serviceWorker" in navigator ? await navigator.serviceWorker.getRegistration().catch(() => null) : null;
+  if (reg) {
+    try {
+      await reg.update();
+    } catch {
+      /* hors ligne : on regarde quand même si une version attend déjà */
+    }
+    const nouvelle = reg.waiting || (await finInstallation(reg.installing));
+    if (nouvelle) {
+      etat.majDemandee = true; // « controllerchange » rechargera la page (enregistrerServiceWorker)
+      nouvelle.postMessage({ type: "MISE_A_JOUR" });
+      return;
+    }
+  }
+  if (auto) return; // rien de plus récent pour l'instant : le bouton reste là
+  if (!navigator.onLine) {
+    toast("Pas de connexion : connectez-vous à Internet, puis touchez à nouveau « Mettre à jour l'appli ».", { erreur: true, duree: 8000 });
+    return;
+  }
+  if ("caches" in globalThis) for (const nom of await caches.keys()) if (nom.startsWith("ma-compta-")) await caches.delete(nom);
+  if (reg) await reg.unregister().catch(() => {});
+  // « reload » : le navigateur redemande chaque fichier à Internet (et range la version fraîche à la place de l'ancienne).
+  await Promise.all(["./", "index.html", "app.js", "calcul.js", "stockage.js", "style.css", "manifest.webmanifest"].map((f) => fetch(f, { cache: "reload" }).catch(() => null)));
+  location.reload();
+}
+
+/** v1.05 — Une relecture de la base a échoué. Si c'est parce qu'une AUTRE fenêtre a ouvert les données avec une version
+ *  plus récente (mise à jour faite là-bas), cette fenêtre-ci, restée en arrière, se recharge pour prendre la nouvelle
+ *  version : tout de suite si aucun écran n'est ouvert, sinon dès qu'on le ferme. Sinon : le message habituel. */
+function erreurRechargement(e) {
+  if (e?.code !== "donnees-plus-recentes") {
+    signalerErreur(e);
+    return;
+  }
+  if (!etat.pile.length) {
+    location.reload();
+    return;
+  }
+  etat.versionDepassee = true;
+  toast("L'appli a été mise à jour dans une autre fenêtre : elle se rechargera quand vous fermerez cet écran.", { duree: 8000 });
+}
+
 /** L'écran de secours : les données sont là, mais l'affichage a échoué. On permet au moins de les mettre à l'abri. */
 function afficherSecours(e) {
   $("#calque").hidden = true;
@@ -2738,7 +3021,9 @@ async function demarrer() {
   try {
     await chargerDonnees();
   } catch (e) {
-    $("#vue").innerHTML = `<div class="bloc vide"><strong>Impossible d'ouvrir vos données.</strong>${esc(e.message)}<br />Vérifiez que le navigateur n'est pas en navigation privée, puis rechargez la page.</div>`;
+    afficherDonneesInaccessibles(e); // v1.05 — plus d'écran sans issue : un bouton pour mettre l'appli à jour
+    await enregistrerServiceWorker(); // v1.05 — même bloquée, l'appli cherche (et propose) une version plus récente
+    if (e?.code === "donnees-plus-recentes") rechargerAppli({ auto: true }).catch(() => {}); // v1.05 — et l'installe d'elle-même si elle existe
     return;
   }
   appliquerAffichage();

@@ -13,6 +13,10 @@
 # v1.03 — + contrastes mesurés (clair et sombre), retour d'avant restauration lancé depuis le guide.
 # v1.04 — + 👥 duo (deux appareils qui s'envoient un fichier), réception par « Partager », fusion tout ou rien,
 #         passage des données de la v1.03 au format 2, écrans du duo, textes pour PC.
+# v1.05 — + jamais bloquée : données plus récentes (bouton, mise à jour automatique), fenêtre restée en retard.
+# v1.06 — + périodes (Mois, Année, Tout, Du … au) dans Opérations et Stats, totaux qui suivent la recherche, filtre
+#         Entrées / Sorties, détail du solde et aperçu dans l'écran du compte ; débordements mesurés sur la vraie
+#         largeur de l'écran (sur téléphone, Chrome élargissait la page et le débordement passait inaperçu).
 # Toutes les données sont FABRIQUÉES ici : jamais de vraies données.
 
 import argparse
@@ -196,22 +200,42 @@ def texte(page, selecteur):
 
 
 def sans_debordement(page, ou):
+    # v1.06 — On compare à la VRAIE largeur de l'écran (360, 412, 728…), pas à window.innerWidth : sur un téléphone,
+    # quand un élément déborde, Chrome élargit la page (innerWidth passe de 360 à 383) et le débordement passait inaperçu.
+    ecran = page.viewport_size["width"]  # v1.06
     largeur = page.evaluate("[document.documentElement.scrollWidth, window.innerWidth]")
-    assert largeur[0] <= largeur[1], f"défilement horizontal ({ou}) : {largeur[0]} px pour {largeur[1]} px"
+    assert max(largeur) <= ecran, f"défilement horizontal ({ou}) : {max(largeur)} px pour un écran de {ecran} px"  # v1.06
     # Un élément qui dépasse mais qui est coupé proprement par son parent (texte « … ») n'est pas un débordement.
     trop_larges = page.evaluate(
-        """() => [...document.querySelectorAll('body *')].filter(e => {
+        """(ecran) => [...document.querySelectorAll('body *')].filter(e => {
             const r = e.getBoundingClientRect();
-            if (!(r.width > 0 && (r.right > innerWidth + 1 || r.left < -1))) return false;
+            if (!(r.width > 0 && (r.right > ecran + 1 || r.left < -1))) return false;
             if (getComputedStyle(e).position === 'fixed' || e.closest('.invisible')) return false;
             for (let p = e.parentElement; p && p !== document.body; p = p.parentElement) {
               const ox = getComputedStyle(p).overflowX;
-              if (ox !== 'visible') { const q = p.getBoundingClientRect(); if (q.right <= innerWidth + 1 && q.left >= -1) return false; }
+              if (ox !== 'visible') { const q = p.getBoundingClientRect(); if (q.right <= ecran + 1 && q.left >= -1) return false; }
             }
             return true;
-          }).slice(0, 5).map(e => (e.className || e.tagName) + ' « ' + (e.textContent || '').trim().slice(0, 30) + ' »')"""
+          }).slice(0, 5).map(e => (e.className || e.tagName) + ' « ' + (e.textContent || '').trim().slice(0, 30) + ' »')""",
+        ecran,  # v1.06
     )
     assert not trop_larges, f"élément qui sort de l'écran ({ou}) : {trop_larges}"
+    # v1.06 — Ni qui sort de sa carte (.bloc) : un montant posé sur le bord de la carte, c'est un chevauchement.
+    hors_carte = page.evaluate(
+        """() => {
+          const hors = [];
+          for (const b of document.querySelectorAll('.bloc')) {
+            const q = b.getBoundingClientRect();
+            if (!q.width || b.closest('.invisible')) continue;
+            for (const e of b.querySelectorAll('*')) {
+              const r = e.getBoundingClientRect();
+              if (r.width && (r.right > q.right + 1 || r.left < q.left - 1)) hors.push((e.className?.baseVal ?? e.className ?? e.tagName) + ' « ' + (e.textContent || '').trim().slice(0, 30) + ' »');
+            }
+          }
+          return hors.slice(0, 5);
+        }"""
+    )
+    assert not hors_carte, f"élément qui sort de sa carte ({ou}) : {hors_carte}"
 
 
 def date_locale(page):
@@ -1698,6 +1722,376 @@ def test_affichage_duo(nav, srv, captures):
         s.fermer()
 
 
+# ----------------------------------------------------------------- v1.05 — jamais bloquée
+
+POSER_SCHEMA = """async (n) => {
+  const S = await import("./stockage.js");
+  const d = await S.chargerTout();
+  await S.ecrire({ parametres: { meta: { ...d.meta, schema: n } } });
+}"""
+
+
+def publier_version_suivante(copie):
+    """Comme toi sur GitHub : une version N+1 dont le format des données est plus récent (n° de format + 1, avec sa migration)."""
+    v = re.search(r'const VERSION = "([\d.]+)"', (copie / "app.js").read_text(encoding="utf-8")).group(1)
+    suivante = f"{v}-suivante"
+    for nom, motif, remplace in [
+        ("app.js", f'const VERSION = "{v}"', f'const VERSION = "{suivante}"'),
+        ("sw.js", f'"ma-compta-v{v}"', f'"ma-compta-v{suivante}"'),
+        ("calcul.js", f"export const SCHEMA = {SCHEMA};", f"export const SCHEMA = {SCHEMA + 1};"),
+        ("calcul.js", "export const MIGRATIONS = Object.freeze({ 1: migrer1vers2 });", f"export const MIGRATIONS = Object.freeze({{ 1: migrer1vers2, {SCHEMA}: (s) => ({{ ...s, schema: {SCHEMA + 1} }}) }});"),
+    ]:
+        f = copie / nom
+        contenu = f.read_text(encoding="utf-8")
+        assert motif in contenu, f"{motif} introuvable dans {nom}"
+        f.write_text(contenu.replace(motif, remplace), encoding="utf-8")
+    return suivante
+
+
+def version_dans_reglages(page):
+    onglet(page, "reglages")
+    return re.search(r"version (\S+)", texte(page, ".a-propos")).group(1)
+
+
+def test_donnees_plus_recentes(nav, _srv):
+    """v1.05 — Données déjà ouvertes par une version plus récente (mise à jour faite dans une autre fenêtre, copie de
+    l'appli restée en retard…) : plus d'écran sans issue. Tant que rien de plus récent n'est publié : explication, bouton
+    « Mettre à jour l'appli » qui répare les FICHIERS de l'appli sans jamais toucher aux données. Dès que la version plus
+    récente est publiée : l'appli la trouve et l'installe d'elle-même, puis ouvre les données."""
+    dossier = Path(tempfile.mkdtemp(prefix="recente-"))
+    copie = dossier / "appli"
+    shutil.copytree(RACINE, copie, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    srv = Serveur(copie)
+    try:
+        s = Session(nav, srv)
+        page = s.ouvrir()
+        guide(page)
+        saisir(page, "7", "def-courses")
+        attendre(page, "() => navigator.serviceWorker.controller !== null")
+        page.evaluate(POSER_SCHEMA, SCHEMA + 1)  # une version plus récente est passée par là
+        page.reload()
+        expect(page.locator("#vue")).to_contain_text("Impossible d'ouvrir vos données")
+        expect(page.locator("#vue")).to_contain_text("rien n'est effacé")
+        bouton = page.locator('[data-action="recharger-appli"]')
+        expect(bouton).to_be_visible()
+        assert page.evaluate("document.querySelector('#onglets').inert"), "les onglets ne mènent à rien ici : ils ne doivent pas effacer le bouton"
+        page.evaluate("window.dispatchEvent(new PopStateEvent('popstate', { state: { onglet: 'reglages', profondeur: 0 } }))")  # bouton « retour » d'Android
+        expect(page.locator('[data-action="recharger-appli"]')).to_be_visible()
+        sans_debordement(page, "écran « Impossible d'ouvrir vos données »")
+        # Le bouton, sans version plus récente publiée : les fichiers de l'appli sont repris d'Internet ; les données, jamais touchées.
+        page.evaluate("async () => { const n = (await caches.keys()).find((x) => x.startsWith('ma-compta-')); await (await caches.open(n)).put('/sentinelle', new Response('x')); }")
+        with page.expect_event("load", timeout=15000):
+            bouton.click()
+        expect(page.locator('[data-action="recharger-appli"]')).to_be_visible()
+        trace = page.evaluate("(async () => { for (const n of await caches.keys()) if (await (await caches.open(n)).match('/sentinelle')) return true; return false; })()")
+        assert trace is False, "les fichiers gardés pour le hors ligne auraient dû être repris"
+        base = s.base()
+        assert [o["montant"] for o in base["operations"]] == [-700] and base["meta"]["schema"] == SCHEMA + 1, "la réparation ne doit JAMAIS toucher aux données"
+        # La version plus récente est publiée : au lancement suivant, l'appli l'installe d'elle-même et ouvre les données.
+        attendre(page, "() => navigator.serviceWorker.controller !== null")
+        suivante = publier_version_suivante(copie)
+        page.reload()
+        page.wait_for_selector(".solde-chiffre", timeout=30000)
+        assert version_dans_reglages(page) == suivante
+        assert [o["montant"] for o in s.base()["operations"]] == [-700]
+        s.fermer()
+    finally:
+        srv.arreter()
+        shutil.rmtree(dossier, ignore_errors=True)
+
+
+def test_fenetre_en_retard(nav, _srv):
+    """v1.05 — L'appli ouverte trois fois (appli installée + onglets). La mise à jour est faite dans B, qui convertit les
+    données au nouveau format. C (aucun écran ouvert) se recharge d'elle-même et prend la nouvelle version ; A (une saisie
+    ouverte) prévient, puis se recharge quand on ferme la saisie. Plus de « Impossible d'ouvrir vos données »."""
+    dossier = Path(tempfile.mkdtemp(prefix="retard-"))
+    copie = dossier / "appli"
+    shutil.copytree(RACINE, copie, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    srv = Serveur(copie)
+    try:
+        s = Session(nav, srv)
+        a = s.ouvrir()
+        guide(a)
+        attendre(a, "() => navigator.serviceWorker.controller !== null")
+        b = s.nouvelle_page()
+        b.wait_for_selector(".solde-chiffre")
+        c = s.nouvelle_page()
+        c.wait_for_selector(".solde-chiffre")
+        a.click(".onglet-plus")
+        a.wait_for_selector(".pave")
+        suivante = publier_version_suivante(copie)
+        b.evaluate("navigator.serviceWorker.getRegistration().then(r => r.update())")
+        b.wait_for_selector('[data-action="mettre-a-jour"]', timeout=20000)
+        with c.expect_event("load", timeout=20000):  # C se recharge d'elle-même
+            with b.expect_event("load", timeout=15000):
+                b.click('[data-action="mettre-a-jour"]')
+        b.wait_for_selector(".solde-chiffre")
+        assert s.base()["meta"]["schema"] == SCHEMA + 1, "la nouvelle version doit avoir converti les données"
+        c.wait_for_selector(".solde-chiffre")
+        assert version_dans_reglages(c) == suivante
+        expect(a.locator("text=mise à jour dans une autre fenêtre")).to_be_visible()
+        with a.expect_event("load", timeout=15000):
+            a.keyboard.press("Escape")  # on ferme la saisie : A se recharge et prend la nouvelle version
+        a.wait_for_selector(".solde-chiffre")
+        assert version_dans_reglages(a) == suivante
+        for p in (a, b, c):
+            assert p.locator("text=Impossible d'ouvrir vos données").count() == 0
+        s.fermer()
+    finally:
+        srv.arreter()
+        shutil.rmtree(dossier, ignore_errors=True)
+
+
+# ----------------------------------------------------------------- v1.06 — périodes et détail du solde
+
+AUJOURDHUI_106 = dt.datetime(2026, 12, 15, 16, 0, tzinfo=dt.timezone.utc)  # v1.06 — le 15/12/2026, midi en Guadeloupe
+
+
+def saisir_le(page, montant, categorie, date, sens="depense"):
+    """v1.06 — Une opération à une date choisie (le champ 📅 de la saisie)."""
+    page.click(".onglet-plus")
+    page.wait_for_selector(".pave")
+    if sens != "depense":
+        page.click(f'.segments [data-sens="{sens}"]')
+    page.fill('[data-champ="saisie-date"]', date)
+    page.dispatch_event('[data-champ="saisie-date"]', "change")
+    taper(page, montant)
+    page.click(f'.tuile[data-id="{categorie}"]')
+    page.wait_for_selector(".saisie", state="detached")
+
+
+def preparer_annee(page):
+    """v1.06 — Un compte parti le 11/11/2026 avec 1 000 €, et 6 opérations dont une de janvier 2026,
+    datée d'AVANT le départ (déjà comprise dans les 1 000 €). Données INVENTÉES."""
+    page.wait_for_selector(".guide-titre")
+    page.click("text=Commencer")
+    page.fill("#guide-nom", "Compte perso")
+    page.fill("#guide-solde", "1000")
+    page.fill("#guide-date", "2026-11-11")
+    page.click("text=Suivant")
+    page.click("text=Suivant")
+    page.click("text=Terminer")
+    page.wait_for_selector(".solde-chiffre")
+    saisir_le(page, "1500", "def-salaire", "2026-01-12", sens="revenu")
+    saisir_le(page, "1450", "def-salaire", "2026-11-28", sens="revenu")
+    saisir_le(page, "87,6", "def-courses", "2026-11-20")
+    saisir_le(page, "1450", "def-salaire", "2026-12-02", sens="revenu")
+    saisir_le(page, "650", "def-logement", "2026-12-05")
+    saisir_le(page, "42,3", "def-courses", "2026-12-14")
+    page.wait_for_timeout(500)  # la protection anti double toucher (450 ms) après un enregistrement
+
+
+def choisir_mode(page, cible, mode):
+    """v1.06 — Mois · Année · Tout · Du … au."""
+    bouton = page.locator(f'[data-action="mode-periode"][data-cible="{cible}"][data-mode="{mode}"]')
+    bouton.click()
+    expect(bouton).to_have_attribute("aria-pressed", "true")
+
+
+def montre(texte_lu, motif):
+    """v1.06 — « Entrées » puis « +4 400,00 € » (quel que soit le blanc entre les deux)."""
+    assert re.search(motif, texte_lu), f"{motif!r} introuvable dans : {texte_lu!r}"
+
+
+def test_periodes(nav, srv):
+    """v1.06 — 📋 Opérations et 📊 Stats : Mois, Année, Tout, Du … au ; totaux qui suivent la recherche ; Entrées / Sorties."""
+    s = Session(nav, srv, heure=AUJOURDHUI_106)
+    page = s.ouvrir()
+    preparer_annee(page)
+    onglet(page, "operations")
+    expect(page.locator('[data-mode="mois"][data-cible="ops"]')).to_have_attribute("aria-pressed", "true")  # comme avant
+    assert texte(page, ".nav-mois h1") == "Décembre 2026"
+    r = texte(page, "#resume-ops")
+    montre(r, r"Entrées\s+\+1 450,00 €")
+    montre(r, r"Sorties\s+−692,30 €")
+    montre(r, r"Solde\s+\+757,70 €")
+    assert "avant le départ" not in r and "Différence" not in r, r
+    # Année : la somme des 12 mois, l'opération de janvier comprise (signalée)
+    choisir_mode(page, "ops", "annee")
+    assert texte(page, ".nav-mois h1") == "2026"
+    r = texte(page, "#resume-ops")
+    montre(r, r"Entrées\s+\+4 400,00 €")
+    montre(r, r"Sorties\s+−779,90 €")
+    montre(r, r"Différence\s+\+3 620,10 €")
+    assert "Dont 1 opération datée d'avant le départ de son compte (+1 500,00 €)" in r, r
+    assert page.locator(".mois-entete h2").all_inner_texts() == ["Décembre 2026", "Novembre 2026", "Janvier 2026"]
+    expect(page.locator(".ligne-op")).to_have_count(6)
+    expect(page.locator(".ligne-op", has_text="avant le départ")).to_have_count(1)
+    page.click('[data-action="mois-prec"][data-cible="ops"]')  # ◀ : l'année d'avant
+    assert texte(page, ".nav-mois h1") == "2025"
+    assert "Aucune opération sur cette période." in texte(page, "#liste-ops")
+    page.click('[data-action="mois-actuel"][data-cible="ops"]')  # toucher le titre : l'année en cours
+    assert texte(page, ".nav-mois h1") == "2026"
+    # Tout : de la 1re opération à aujourd'hui
+    choisir_mode(page, "ops", "tout")
+    assert texte(page, ".nav-periode h1") == "Depuis le début"
+    assert texte(page, ".nav-periode p") == "Du 12 janv. 2026 au 15 déc. 2026"
+    montre(texte(page, "#resume-ops"), r"Différence\s+\+3 620,10 €")
+    # Entrées seulement, puis Sorties seulement : la liste et le total suivent
+    page.click('[data-action="filtre-sens"][data-valeur="entrees"]')
+    expect(page.locator('[data-action="filtre-sens"][data-valeur="entrees"]')).to_have_attribute("aria-pressed", "true")
+    expect(page.locator('[data-action="filtre-sens"][data-valeur=""]')).to_have_attribute("aria-pressed", "false")
+    expect(page.locator(".ligne-op")).to_have_count(3)
+    r = texte(page, "#resume-ops")
+    montre(r, r"Entrées\s+\+4 400,00 €")
+    assert "Sorties" not in r and "Différence" not in r and "recherche et filtres compris" in r, r
+    page.click('[data-action="filtre-sens"][data-valeur="sorties"]')
+    expect(page.locator(".ligne-op")).to_have_count(3)
+    r = texte(page, "#resume-ops")
+    montre(r, r"Sorties\s+−779,90 €")
+    assert "Entrées" not in r and "avant le départ" not in r, r  # l'opération de janvier est une entrée
+    page.click('[data-action="filtre-sens"][data-valeur=""]')
+    expect(page.locator(".ligne-op")).to_have_count(6)
+    # La recherche fouille toute la période, et les totaux la suivent (« combien en courses ? »)
+    page.fill('[data-champ="filtre-texte"]', "courses")
+    expect(page.locator(".ligne-op")).to_have_count(2)
+    r = texte(page, "#resume-ops")
+    montre(r, r"Sorties\s+−129,90 €")
+    montre(r, r"Entrées\s+0,00 €")
+    assert page.evaluate("document.activeElement.dataset.champ") == "filtre-texte", "la recherche doit garder le clavier"
+    page.fill('[data-champ="filtre-texte"]', "")
+    expect(page.locator(".ligne-op")).to_have_count(6)
+    # Du … au : part de la période regardée (Tout), puis suit les dates
+    choisir_mode(page, "ops", "plage")
+    assert page.input_value('[data-champ="plage-du"][data-cible="ops"]') == "2026-01-12"
+    assert page.input_value('[data-champ="plage-au"][data-cible="ops"]') == "2026-12-15"
+    page.fill('[data-champ="plage-du"][data-cible="ops"]', "2026-12-01")
+    r = texte(page, "#resume-ops")
+    montre(r, r"Entrées\s+\+1 450,00 €")
+    montre(r, r"Sorties\s+−692,30 €")
+    expect(page.locator(".ligne-op")).to_have_count(3)
+    page.fill('[data-champ="plage-du"][data-cible="ops"]', "0002-12-01")  # une année en cours de frappe (clavier du PC) : ignorée
+    montre(texte(page, "#resume-ops"), r"Entrées\s+\+1 450,00 €")
+    page.fill('[data-champ="plage-au"][data-cible="ops"]', "2026-11-25")  # avant le « Du » : le « Du » suit
+    assert page.input_value('[data-champ="plage-du"][data-cible="ops"]') == "2026-11-25"
+    expect(page.locator(".ligne-op")).to_have_count(0)
+    assert "Aucune opération sur cette période." in texte(page, "#liste-ops")
+    page.fill('[data-champ="plage-du"][data-cible="ops"]', "2026-11-01")
+    expect(page.locator(".ligne-op")).to_have_count(1)  # les courses du 20/11
+    # Chaque façon de regarder garde sa place ; Mois → Année prend l'année du mois regardé
+    choisir_mode(page, "ops", "mois")
+    assert texte(page, ".nav-mois h1") == "Décembre 2026"
+    for _ in range(12):
+        page.click('[data-action="mois-prec"][data-cible="ops"]')
+    assert texte(page, ".nav-mois h1") == "Décembre 2025"
+    choisir_mode(page, "ops", "annee")
+    assert texte(page, ".nav-mois h1") == "2025"
+    choisir_mode(page, "ops", "plage")
+    assert page.input_value('[data-champ="plage-du"][data-cible="ops"]') == "2026-11-01"
+    # 📊 Stats : le même choix, avec sa propre position
+    onglet(page, "stats")
+    assert texte(page, ".nav-mois h1") == "Décembre 2026"
+    choisir_mode(page, "stats", "annee")
+    st = texte(page, "#contenu-stats")
+    montre(st, r"Sorties par catégorie\s+779,90 €")
+    montre(st, r"Entrées par catégorie\s+4 400,00 €")
+    choisir_mode(page, "stats", "plage")
+    page.fill('[data-champ="plage-du"][data-cible="stats"]', "2026-12-01")
+    montre(texte(page, "#contenu-stats"), r"Sorties par catégorie\s+692,30 €")
+    choisir_mode(page, "stats", "tout")
+    montre(texte(page, "#contenu-stats"), r"Entrées par catégorie\s+4 400,00 €")
+    # « Tout voir » (accueil) ouvre vraiment tout ; « Voir le détail » ouvre le mois en cours
+    onglet(page, "accueil")
+    page.click('[data-action="voir-tout"]')
+    expect(page.locator('[data-mode="tout"][data-cible="ops"]')).to_have_attribute("aria-pressed", "true")
+    expect(page.locator(".ligne-op")).to_have_count(6)
+    onglet(page, "accueil")
+    page.click('[data-action="voir-mois"]')
+    expect(page.locator('[data-mode="mois"][data-cible="ops"]')).to_have_attribute("aria-pressed", "true")
+    assert texte(page, ".nav-mois h1") == "Décembre 2026"
+    base = s.base()  # regarder n'écrit rien
+    assert len(base["operations"]) == 6 and base["comptes"][0]["date_depart"] == "2026-11-11"
+    s.fermer()
+
+
+def test_periodes_a_minuit(nav, srv):
+    """v1.06 — L'appli reste ouverte le 31/12 au soir : à minuit, le mois et l'année regardés suivent (s'ils étaient « en cours »)."""
+    s = Session(nav, srv, heure=dt.datetime(2027, 1, 1, 3, 50, tzinfo=dt.timezone.utc))  # 31/12/2026, 23 h 50 en Guadeloupe
+    page = s.ouvrir()
+    guide(page)
+    onglet(page, "operations")
+    page.click('[data-action="mois-prec"][data-cible="ops"]')  # ◀ ▶ : le mois en cours, choisi à la main
+    page.click('[data-action="mois-suiv"][data-cible="ops"]')
+    assert texte(page, ".nav-mois h1") == "Décembre 2026"
+    onglet(page, "stats")
+    choisir_mode(page, "stats", "annee")
+    page.click('[data-action="mois-prec"][data-cible="stats"]')  # ◀ ▶ : l'année en cours, choisie à la main
+    page.click('[data-action="mois-suiv"][data-cible="stats"]')
+    assert texte(page, ".nav-mois h1") == "2026"
+    page.clock.set_fixed_time(dt.datetime(2027, 1, 1, 4, 10, tzinfo=dt.timezone.utc))  # 0 h 10 : le 1er janvier 2027
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")  # comme au retour sur l'appli
+    expect(page.locator(".nav-mois h1")).to_have_text("2027")
+    onglet(page, "operations")
+    assert texte(page, ".nav-mois h1") == "Janvier 2027"
+    s.fermer()
+
+
+def test_detail_du_solde(nav, srv):
+    """v1.06 — 🏠 Le solde se décompose (départ + opérations depuis) ; l'écran du compte montre le solde AVANT d'enregistrer."""
+    s = Session(nav, srv, heure=AUJOURDHUI_106)
+    page = s.ouvrir()
+    preparer_annee(page)
+    assert texte(page, ".solde-chiffre") == "3 120,10 €"  # l'entrée de janvier n'y est pas : déjà dans les 1 000 €
+    assert texte(page, ".solde-depuis") == "Depuis le 11 nov. 2026, départ du compte"
+    bouton = page.locator('[data-action="detail-capital"]')
+    expect(bouton).to_have_attribute("aria-expanded", "false")
+    assert page.locator("#detail-capital").count() == 0
+    bouton.click()
+    expect(bouton).to_have_attribute("aria-expanded", "true")
+    d = texte(page, "#detail-capital")
+    montre(d, r"Solde de départ \(11 nov\. 2026\)\s+1 000,00 €")
+    montre(d, r"5 opérations depuis\s+\+2 120,10 €")
+    montre(d, r"Solde aujourd'hui\s+3 120,10 €")
+    assert "1 opération datée d'avant le départ : déjà comprise dans le solde de départ" in d, d
+    assert page.evaluate("document.activeElement.dataset.action") == "detail-capital", "le focus reste sur le bouton"
+    # « Changer la date ou le solde de départ » : l'aperçu suit la frappe, AVANT d'enregistrer
+    page.click(".detail-modifier")
+    page.wait_for_selector("#compte-apercu")
+    assert texte(page, "#compte-apercu") == "Solde aujourd'hui : 3 120,10 €. 5 opérations comptées, 1 datée d'avant le départ (déjà dans le solde de départ).", texte(page, "#compte-apercu")
+    page.fill("#compte-date", "2026-01-01")
+    page.fill("#compte-solde", "100")
+    assert texte(page, "#compte-apercu") == "Avec ces réglages, solde aujourd'hui : 3 720,10 € (au lieu de 3 120,10 €). 6 opérations comptées.", texte(page, "#compte-apercu")
+    page.click('[data-action="signe"][data-cible="compte-solde"]')  # ± : à découvert ce jour-là
+    assert texte(page, "#compte-apercu").startswith("Avec ces réglages, solde aujourd'hui : 3 520,10 €"), texte(page, "#compte-apercu")
+    page.fill("#compte-solde", "abc")
+    assert "illisible" in texte(page, "#compte-apercu")
+    page.fill("#compte-solde", "-100")
+    assert s.base()["comptes"][0]["date_depart"] == "2026-11-11", "rien n'est enregistré avant « Enregistrer »"
+    page.click('[data-action="enregistrer-compte"]')
+    page.wait_for_selector(".ecran", state="detached")
+    expect(page.locator(".solde-chiffre")).to_have_text(re.compile("3.520,10.€"))
+    d = texte(page, "#detail-capital")  # toujours déplié
+    montre(d, r"Solde de départ \(1 janv\. 2026\)\s+−100,00 €")
+    montre(d, r"6 opérations depuis\s+\+3 620,10 €")
+    assert "avant le départ" not in d, d
+    base = s.base()
+    assert (base["comptes"][0]["date_depart"], base["comptes"][0]["solde_depart"]) == ("2026-01-01", -10000), base["comptes"][0]
+    assert len(base["operations"]) == 6
+    onglet(page, "operations")  # plus aucune opération « avant le départ »
+    choisir_mode(page, "ops", "tout")
+    assert "avant le départ" not in texte(page, "#vue")
+    onglet(page, "accueil")
+    page.click('[data-action="detail-capital"]')  # replier
+    expect(page.locator('[data-action="detail-capital"]')).to_have_attribute("aria-expanded", "false")
+    assert page.locator("#detail-capital").count() == 0
+    # Deux comptes : « Solde total », un bloc par compte ; pas d'aperçu pour un compte sans opération
+    onglet(page, "reglages")
+    page.click('[data-action="ajouter-compte"]')
+    page.fill("#compte-nom", "Livret A")
+    page.select_option("#compte-type", "livret")
+    page.fill("#compte-solde", "500")
+    assert page.locator("#compte-apercu").count() == 0
+    page.click('[data-action="enregistrer-compte"]')
+    page.wait_for_selector(".ecran", state="detached")
+    onglet(page, "accueil")
+    assert texte(page, ".solde-depuis") == "Chaque compte depuis sa date de départ"
+    assert texte(page, ".solde-chiffre") == "4 020,10 €"
+    page.click('[data-action="detail-capital"]')
+    expect(page.locator(".detail-compte")).to_have_count(2)
+    assert "Livret A" in texte(page, "#detail-capital")
+    s.fermer()
+
+
 def test_installable(nav, srv):
     """On demande à Chrome lui-même (son protocole de débogage) si l'appli est installable."""
     s = Session(nav, srv)
@@ -1757,6 +2151,27 @@ def test_affichage(nav, srv, captures):
                     if captures:
                         page.screenshot(path=str(captures / f"{nom}_{vue}.png"))
                     sans_debordement(page, f"{nom} {vue}")
+                onglet(page, "operations")  # v1.06 — Année, Tout, Du … au (les en-têtes les plus chargés)
+                for mode in ("annee", "tout", "plage"):
+                    choisir_mode(page, "ops", mode)
+                    page.evaluate("window.scrollTo(0, 0)")
+                    if captures:
+                        page.screenshot(path=str(captures / f"{nom}_operations_{mode}.png"))
+                    sans_debordement(page, f"{nom} opérations {mode}")
+                    coupes = page.evaluate(
+                        "[...document.querySelectorAll('.segments-periode button, .filtre-sens .puce')].filter(b => b.scrollWidth > b.clientWidth + 1).map(b => b.textContent)"
+                    )
+                    assert not coupes, f"libellé coupé ({nom} {mode}) : {coupes}"
+                choisir_mode(page, "ops", "mois")
+                onglet(page, "accueil")  # v1.06 — le détail du solde déplié
+                page.click('[data-action="detail-capital"]')
+                page.wait_for_selector("#detail-capital")
+                page.evaluate("window.scrollTo(0, 0)")
+                if captures:
+                    page.screenshot(path=str(captures / f"{nom}_accueil_detail.png"))
+                sans_debordement(page, f"{nom} détail du solde")
+                page.click('[data-action="detail-capital"]')
+                page.wait_for_selector("#detail-capital", state="detached")
                 onglet(page, "reglages")  # v1.01 — l'écran « Partager l'appli »
                 page.click('[data-action="ouvrir-partage"]')
                 page.wait_for_selector("#message-partage")
@@ -1831,6 +2246,11 @@ def main():
             ("affichage du duo", lambda: test_affichage_duo(nav, srv, captures)),  # v1.04
             ("fusion atomique", lambda: test_fusion_atomique(nav, srv, travail)),  # v1.04
             ("textes pour PC", lambda: test_textes_pc(nav, srv)),  # v1.04
+            ("données plus récentes", lambda: test_donnees_plus_recentes(nav, srv)),  # v1.05
+            ("fenêtre en retard", lambda: test_fenetre_en_retard(nav, srv)),  # v1.05
+            ("périodes", lambda: test_periodes(nav, srv)),  # v1.06
+            ("détail du solde", lambda: test_detail_du_solde(nav, srv)),  # v1.06
+            ("périodes à minuit", lambda: test_periodes_a_minuit(nav, srv)),  # v1.06
             ("parcours complet", lambda: test_parcours_complet(nav, srv)),
             ("virement", lambda: test_virement(nav, srv)),
             ("mode bouton", lambda: test_mode_bouton(nav, srv)),

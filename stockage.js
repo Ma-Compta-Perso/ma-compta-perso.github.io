@@ -244,7 +244,11 @@ export async function migrerSiBesoin(donnees, versionAppli) {
   const schema = donnees.meta?.schema ?? SCHEMA;
   if (schema === SCHEMA) return donnees;
   if (schema > SCHEMA) {
-    throw new Error("Les données de cet appareil viennent d'une version plus récente de l'appli. Recharge la page pour obtenir la dernière version.");
+    // v1.05 — une erreur RECONNAISSABLE (code) : l'appli cherche alors sa dernière version et propose « Mettre à jour l'appli »,
+    // au lieu d'un écran sans issue (une appli installée n'a pas de bouton « Recharger »).
+    const e = new Error("Ces données ont déjà été ouvertes par une version plus récente de l'appli : il faut cette version pour les lire."); // v1.05
+    e.code = "donnees-plus-recentes"; // v1.05
+    throw e; // v1.05
   }
   await ecrireCopieSecurite("avant-migration", donnees);
   const ancien = { schema, reglages: donnees.reglages };

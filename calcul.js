@@ -336,6 +336,72 @@ export function titrePeriode(p, jourDebut = 1) {
   return jourDebut === 1 ? nom : `${nom} · ${dateCourte(p.debut)} → ${dateCourte(p.fin)}`;
 }
 
+/* ---------- v1.06 — Choisir la période regardée : Mois, Année, Tout, Du … au … ---------- */
+
+// v1.06 — Les 4 façons de regarder ses opérations (📋 Opérations et 📊 Stats). Pourquoi : un mois à la fois ne suffit pas
+// pour revoir une année, ou tout ce qui a été noté depuis le début.
+export const MODES_PERIODE = Object.freeze([
+  { id: "mois", nom: "Mois" }, // v1.06 — le mois de budget (comme avant)
+  { id: "annee", nom: "Année" }, // v1.06 — l'année civile, du 1er janvier au 31 décembre
+  { id: "tout", nom: "Tout" }, // v1.06 — de la 1re à la dernière opération notée
+  { id: "plage", nom: "Du … au" }, // v1.06 — deux dates au choix
+]);
+
+/** v1.06 — La date de la 1re et de la dernière opération (supprimées exclues) ; null s'il n'y en a aucune. */
+export function bornesOperations(operations) {
+  let debut = null;
+  let fin = null;
+  for (const o of operations) {
+    if (o.supprime || !dateValide(o.date)) continue;
+    if (debut === null || o.date < debut) debut = o.date;
+    if (fin === null || o.date > fin) fin = o.date;
+  }
+  return debut === null ? null : { debut, fin };
+}
+
+/** v1.06 — La période à afficher selon le choix { mode, mois, annee, du, au } : { mode, debut, fin, … }, bornes incluses.
+ *  - mois  : le mois de budget `mois` (null = celui d'aujourd'hui) ;
+ *  - annee : l'année civile `annee` (null = celle d'aujourd'hui) ;
+ *  - tout  : de la 1re opération à la dernière, aujourd'hui compris (rien de noté → aujourd'hui seul, vide: true) ;
+ *  - plage : du `du` au `au` (dates remises dans l'ordre ; une date illisible → aujourd'hui). */
+export function periodeChoisie(choix = {}, { aujourdhui, jourDebut = 1, operations = [] } = {}) {
+  const mode = MODES_PERIODE.some((x) => x.id === choix.mode) ? choix.mode : "mois";
+  if (mode === "annee") {
+    const a = Math.min(2999, Math.max(1900, Number.isInteger(choix.annee) ? choix.annee : lireDate(aujourdhui).a)); // v1.06 — les années que lireDate accepte
+    return { mode, a, debut: ecrireDate(a, 1, 1), fin: ecrireDate(a, 12, 31) };
+  }
+  if (mode === "tout") {
+    const b = bornesOperations(operations);
+    if (!b) return { mode, debut: aujourdhui, fin: aujourdhui, vide: true };
+    return { mode, debut: b.debut < aujourdhui ? b.debut : aujourdhui, fin: b.fin > aujourdhui ? b.fin : aujourdhui, vide: false };
+  }
+  if (mode === "plage") {
+    let du = dateValide(choix.du) ? choix.du : aujourdhui;
+    let au = dateValide(choix.au) ? choix.au : du;
+    if (du > au) [du, au] = [au, du];
+    return { mode, debut: du, fin: au };
+  }
+  return { ...(choix.mois ?? moisDeBudget(aujourdhui, jourDebut)), mode: "mois" };
+}
+
+/** v1.06 — "11 nov. 2026" : une date courte, toujours avec l'année (dates de départ, périodes). */
+export function dateAvecAnnee(date) {
+  return FMT_COURT_ANNEE.format(dateMidiUTC(date));
+}
+
+/** v1.06 — "Du 12 janv. 2026 au 15 déc. 2026" (ou "Le 15 déc. 2026" pour un seul jour). L'année est toujours écrite : pas d'ambiguïté. */
+export function texteDuAu(debut, fin) {
+  return debut === fin ? `Le ${dateAvecAnnee(debut)}` : `Du ${dateAvecAnnee(debut)} au ${dateAvecAnnee(fin)}`;
+}
+
+/** v1.06 — Le titre d'une période choisie : "Décembre 2026", "2026", "Depuis le début" ou "Du … au …". */
+export function titrePeriodeChoisie(p, jourDebut = 1) {
+  if (p.mode === "annee") return String(p.a);
+  if (p.mode === "tout") return "Depuis le début";
+  if (p.mode === "plage") return texteDuAu(p.debut, p.fin);
+  return titrePeriode(p, jourDebut);
+}
+
 /** "29/10/2026" pour le CSV (format que l'Excel français reconnaît). */
 export function dateCSV(texte) {
   const d = lireDate(texte);
@@ -410,6 +476,51 @@ export function resumePeriode(operations, periode, aujourdhui) {
   return { entrees, sorties, solde: entrees - sorties, aVenirEntrees, aVenirSorties, nb };
 }
 
+/** v1.06 — Parmi les opérations d'une période (réalisées, virements exclus : celles des entrées / sorties),
+ *  celles datées AVANT la date de départ de leur compte. Elles comptent dans les entrées / sorties de la période,
+ *  mais PAS dans le solde du compte (déjà comprises dans son solde de départ) : l'appli le dit, pour que
+ *  « entrées − sorties » ne soit pas pris pour le capital. Renvoie { nb, total } (total en centimes signés). */
+export function avantLeDepart(operations, comptes, periode, aujourdhui) {
+  const depart = new Map(comptes.map((c) => [c.id, c.date_depart]));
+  let nb = 0;
+  let total = 0;
+  for (const o of operations) {
+    if (o.supprime || o.lien_virement || o.date < periode.debut || o.date > periode.fin || o.date > aujourdhui) continue;
+    const d = depart.get(o.compte);
+    if (d && o.date < d) {
+      nb += 1;
+      total += o.montant;
+    }
+  }
+  return { nb, total };
+}
+
+/** v1.06 — Le solde d'un compte, décomposé : solde de départ + opérations depuis la date de départ = solde d'aujourd'hui.
+ *  Même règle que soldeCompte (un test le vérifie) : les opérations datées AVANT la date de départ sont comptées à part
+ *  (nbAvant : déjà comprises dans le solde de départ) ; celles datées après aujourd'hui sont « à venir » (nbAVenir). */
+export function detailCompte(compte, operations, aujourdhui) {
+  let depuis = 0;
+  let nbDepuis = 0;
+  let nbAvant = 0;
+  let nbAVenir = 0;
+  for (const o of operations) {
+    if (o.supprime || o.compte !== compte.id) continue;
+    if (o.date < compte.date_depart) nbAvant += 1;
+    else if (o.date > aujourdhui) nbAVenir += 1;
+    else {
+      depuis += o.montant;
+      nbDepuis += 1;
+    }
+  }
+  return { compte, depart: compte.solde_depart, date_depart: compte.date_depart, depuis, nbDepuis, nbAvant, nbAVenir, solde: compte.solde_depart + depuis };
+}
+
+/** v1.06 — Le détail du capital : chaque compte actif (voir detailCompte) et le total (= « Solde total » de l'accueil). */
+export function detailCapital(comptes, operations, aujourdhui) {
+  const lignes = comptesActifs(comptes).map((c) => detailCompte(c, operations, aujourdhui));
+  return { lignes, total: somme(lignes.map((l) => l.solde)) };
+}
+
 /** Tri d'affichage : la plus récente en premier (à date égale, la dernière saisie en premier). */
 export function trierOperations(ops) {
   return [...ops].sort(
@@ -435,6 +546,23 @@ export function grouperParJour(ops) {
     if (!o.lien_virement) g.total += o.montant;
   }
   return groupes;
+}
+
+/** v1.06 — Regroupe les journées (déjà faites par grouperParJour) par mois civil : [{ a, m, jours, total }].
+ *  Pour les longues périodes (Année, Tout, Du … au) : un repère par mois dans la liste. Le total exclut les virements, comme celui d'un jour. */
+export function grouperParMois(jours) {
+  const mois = [];
+  for (const j of jours) {
+    const d = lireDate(j.date);
+    let g = mois[mois.length - 1];
+    if (!g || g.a !== d.a || g.m !== d.m) {
+      g = { a: d.a, m: d.m, jours: [], total: 0 };
+      mois.push(g);
+    }
+    g.jours.push(j);
+    g.total += j.total;
+  }
+  return mois;
 }
 
 /** Ordre de la grille de catégories : les plus utilisées (90 derniers jours) d'abord, puis l'ordre de la liste.
@@ -476,7 +604,7 @@ export function pourcentage(part, total) {
 }
 
 /* =====================================================================
-   RECHERCHE (dans le mois affiché)
+   RECHERCHE (dans la période affichée) — v1.06 : le mois, l'année, tout, ou du … au …
    ===================================================================== */
 
 export function normaliser(texte) {
@@ -488,12 +616,15 @@ export function normaliser(texte) {
     .trim();
 }
 
-/** Filtre les opérations : texte (libellé, tiers, note, catégorie, compte, montant), compte, catégorie. */
-export function filtrerOperations(ops, { texte = "", compte = "", categorie = "" } = {}, categoriesParId = new Map(), comptesParId = new Map()) {
+/** Filtre les opérations : texte (libellé, tiers, note, catégorie, compte, montant), compte, catégorie,
+ *  et (v1.06) sens : "entrees" ou "sorties" — sans les virements entre mes comptes, comme les totaux Entrées / Sorties. */
+export function filtrerOperations(ops, { texte = "", compte = "", categorie = "", sens = "" } = {}, categoriesParId = new Map(), comptesParId = new Map()) { // v1.06 — + sens
   const q = normaliser(texte);
   return ops.filter((o) => {
     if (compte && o.compte !== compte) return false;
     if (categorie && o.categorie !== categorie) return false;
+    if (sens === "entrees" && (o.lien_virement || o.montant <= 0)) return false; // v1.06 — seulement l'argent qui arrive
+    if (sens === "sorties" && (o.lien_virement || o.montant >= 0)) return false; // v1.06 — seulement l'argent qui part
     if (!q) return true;
     const cat = categoriesParId.get(o.categorie);
     const cpt = comptesParId.get(o.compte);

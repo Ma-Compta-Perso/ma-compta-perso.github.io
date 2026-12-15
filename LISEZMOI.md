@@ -65,6 +65,28 @@ et avec 3 appareils), une catégorie renommée jamais écrasée par une nouvelle
 vérifié. Chaque nouveau test a été vérifié : il ÉCHOUE si on remet le défaut (33 défauts essayés, 33 repérés).
 Astuce : `--seulement =duo` lance un seul test (le nom exact après « = »).
 
+v1.05 — Ajoutés : plus jamais d'écran sans issue. Des données déjà ouvertes par une version plus récente (mise à jour
+faite dans une autre fenêtre, copie de l'appli restée en retard) : explication, bouton « 🔄 Mettre à jour l'appli » qui
+répare les fichiers de l'appli sans jamais toucher aux données, écran qui reste en place (bouton retour, onglets) ; et
+dès que la version plus récente est publiée, l'appli la trouve et l'installe d'elle-même. L'appli ouverte trois fois,
+la mise à jour faite dans l'une (qui convertit les données) : les autres se rechargent d'elles-mêmes (tout de suite, ou
+dès qu'on ferme la saisie en cours). Chaque nouveau test a été vérifié : il ÉCHOUE si on remet le défaut (8 sur 8).
+Vérifié aussi, à part : un téléphone coincé (code de la v1.03 avec des données au format 2) en sort dès que la version
+suivante est publiée, en fermant puis rouvrant l'appli.
+
+v1.06 — Ajoutés : regarder ses opérations autrement qu'un mois à la fois. Dans 📋 Opérations et 📊 Stats : Mois,
+Année (◀ ▶ d'année en année ; toucher le titre ramène à l'année en cours), Tout (de la 1re opération à aujourd'hui) et
+Du … au (part de la période regardée ; une date à moitié tapée est ignorée ; si les dates se croisent, l'autre suit) ;
+chaque façon de regarder garde sa place, et à minuit le mois et l'année « en cours » suivent. Les totaux suivent la
+recherche et les filtres, avec les puces Toutes · Entrées · Sorties (sans les virements, comme les totaux) ; les
+opérations datées d'avant le départ de leur compte sont signalées ; un repère par mois dans les longues listes.
+🏠 Le solde se touche : solde de départ + opérations depuis = solde d'aujourd'hui, compte par compte ; l'écran d'un
+compte montre le solde qu'on aurait AVANT d'enregistrer une autre date ou un autre solde de départ. Côté calcul (Node) :
+une année = la somme de ses 12 mois, le détail du solde = le même solde que partout ailleurs. Le contrôle d'affichage
+mesure maintenant la vraie largeur de l'écran (sur téléphone, Chrome élargissait la page et un débordement passait
+inaperçu) et vérifie que rien ne sort de sa carte. Chaque nouveau test a été vérifié : il ÉCHOUE si on remet le défaut
+(32 sur 32).
+
 S'y ajoutent les tests issus de la relecture indépendante du code (chacun a été vérifié : il ÉCHOUE si on
 remet le bug) : « ↶ Annuler » jamais sous le doigt par erreur, double toucher (jamais 2 comptes, jamais 2
 retours arrière), sauvegarde d'exemple restaurée par erreur puis effacée (la copie de sécurité survit),

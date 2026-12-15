@@ -402,6 +402,11 @@ body.calque-ouvert {
   border-top: 1px solid var(--trait);
 }
 
+/* v1.05 — écran « Impossible d'ouvrir vos données » : les onglets, inactifs, se voient inactifs (seul le bouton compte) */
+.onglets[inert] > * {
+  opacity: 0.35;
+}
+
 .onglet {
   display: flex;
   flex-direction: column;
@@ -479,6 +484,70 @@ body.calque-ouvert {
   margin-top: 0.2rem;
   color: var(--encre-douce);
   font-size: 0.9375rem;
+}
+
+/* v1.06 — Le solde se touche pour voir son détail (solde de départ + opérations depuis) : il reste un simple texte à l'œil. */
+.solde-bouton {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: var(--rayon);
+  background: transparent;
+  text-align: left;
+}
+
+.solde-bouton > span {
+  display: block;
+}
+
+/* v1.06 — « Depuis le 11 nov. 2026, départ du compte », puis « Détail du solde ▾ » sur sa propre ligne */
+.solde-depuis {
+  margin-top: 0.2rem;
+  color: var(--encre-douce);
+  font-size: 0.875rem;
+}
+
+.solde-lien {
+  margin-top: 0.15rem;
+  color: var(--bleu);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+/* v1.06 — Le détail du solde, posé comme une addition (la signature de l'appli), un bloc par compte. */
+.detail-capital {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr); /* un bloc trop large ne doit jamais élargir la page */
+  gap: 0.75rem;
+  margin-top: 0.85rem;
+}
+
+/* v1.06 — Écran étroit et grand texte : le montant passe sous son libellé (aligné à droite) plutôt que de sortir de sa carte. */
+.detail-compte .addition-ligne {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 0.75rem;
+}
+
+.detail-compte .addition-ligne > span:first-child {
+  flex: 1 1 8rem;
+}
+
+.detail-compte .addition-ligne .montant {
+  margin-left: auto;
+}
+
+.detail-compte-nom {
+  font-weight: 650;
+  margin-bottom: 0.35rem;
+}
+
+.detail-modifier {
+  margin-top: 0.35rem;
+  padding-inline: 0;
+  text-align: left;
 }
 
 .liste-comptes {
@@ -582,6 +651,79 @@ body.calque-ouvert {
 .nav-mois .btn-icone {
   font-size: 1.1rem;
   color: var(--bleu);
+}
+
+/* v1.06 — Mois · Année · Tout · Du … au (📋 Opérations et 📊 Stats). Libellés courts, jamais coupés : en très grand texte, ils passent à la ligne. */
+.segments-periode {
+  max-width: 32rem;
+  margin: 0 auto 0.5rem;
+}
+
+.segments-periode button {
+  flex: 1 1 auto; /* chacun la place de son libellé, le reste partagé : « Année » n'est jamais coupé */
+  padding: 0.2rem 0.3rem;
+  line-height: 1.15;
+}
+
+/* v1.06 — « Depuis le début » (Tout) et les deux dates (Du … au) : même place que ◀ Mois ▶ */
+.nav-periode {
+  display: grid;
+  align-content: center;
+  min-height: 3rem;
+  margin-bottom: 0.5rem;
+  text-align: center;
+}
+
+.nav-periode h1 {
+  font-size: 1.125rem;
+}
+
+.plage-dates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(9.5rem, 100%), 1fr)); /* côte à côte ; empilées si l'écran est trop étroit */
+  gap: 0.5rem;
+  text-align: left;
+}
+
+.plage-dates .champ {
+  margin-top: 0;
+  gap: 0.15rem;
+}
+
+.plage-dates input[type="date"] {
+  min-width: 0;
+}
+
+/* v1.06 — Toutes · Entrées · Sorties */
+.filtre-sens .puce {
+  flex: 1 1 auto;
+  justify-content: center;
+}
+
+/* v1.06 — Longues périodes : un repère par mois, les jours dessous */
+.mois-groupe {
+  margin-top: 1.5rem;
+}
+
+.mois-groupe:first-child {
+  margin-top: 0.5rem;
+}
+
+.mois-entete {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+  padding: 0 0.25rem 0.3rem;
+  border-bottom: 2px solid var(--encre);
+}
+
+.mois-groupe .jour:first-of-type {
+  margin-top: 0.6rem;
+}
+
+.jour-entete h3 {
+  font-weight: 650;
 }
 
 .resume-mois {
@@ -990,6 +1132,21 @@ textarea {
 
 .champ-montant .btn {
   padding: 0;
+}
+
+/* v1.06 — Écran d'un compte : le solde d'aujourd'hui qu'on aurait avec ces réglages, avant d'enregistrer */
+.apercu-compte {
+  display: block;
+  padding: 0.6rem 0.75rem;
+  border-radius: 0.6rem;
+  background: var(--surface-2);
+  font-size: 0.875rem;
+  color: var(--encre-douce);
+}
+
+.apercu-compte strong {
+  color: var(--encre);
+  white-space: nowrap;
 }
 
 .choix-icones {

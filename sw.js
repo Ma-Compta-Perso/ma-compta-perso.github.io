@@ -3,7 +3,7 @@
 // ⚠️ Le n° de CACHE change à CHAQUE livraison (même si rien d'autre ne bouge ici) :
 // c'est ce changement qui prévient le téléphone qu'une nouvelle version existe.
 
-const CACHE = "ma-compta-v1.04"; // v1.04 — nouveau n° : c'est lui qui signale la nouvelle version aux téléphones
+const CACHE = "ma-compta-v1.06"; // v1.06 — nouveau n° : c'est lui qui signale la nouvelle version aux téléphones
 // v1.04 — 👥 Un fichier de duo reçu par « Partager → Ma Compta » (Android), gardé ici le temps que l'appli le lise.
 // Nom qui ne commence PAS par « ma-compta- » : le ménage des anciennes versions (activate) ne doit pas l'effacer.
 const RECEPTION = "reception-ma-compta";
